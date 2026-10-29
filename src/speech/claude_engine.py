@@ -234,6 +234,7 @@ class ClaudeEngine:
         try:
             proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.DEVNULL,  # 不接父进程 stdin，否则 CLI 会等输入，首字延迟飙到几十秒
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=_PROJECT_DIR,
