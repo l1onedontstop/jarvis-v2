@@ -20,6 +20,7 @@
 | 📋 **系统集成** | 日历、提醒事项、微信发送（macOS 辅助功能） |
 | 🎬 **打断词** | 播报中说 "shut up" / "wait wait" 打断 TTS |
 | 🔄 **上下文持久** | 历史对话存 JSONL，重启不丢 |
+| 🗂️ **Multica 工作区** | 查单、看评论、回评论（只读 + 回评论，其余先问）。依赖本机 `/usr/local/bin/multica` 转发到 Multica.app 内置 CLI，见下方「Multica 接入」 |
 
 ---
 
@@ -136,6 +137,25 @@ jarvis-v2/
 | 林妹妹 | "林妹妹" | 红楼梦风格，娇俏中文 |
 
 配置在 `config/assistants.json`，可扩展。
+
+---
+
+## 🗂️ Multica 接入
+
+贾维斯能直接操作 Multica 工作区（参宿一，issue 前缀 WS）：查单、看详情、读评论、回评论。走 CLI，不模拟鼠标键盘。
+
+**依赖**：本机 `/usr/local/bin/multica` 转发到 Multica.app 内置的 CLI（只转发参数，不碰 token）：
+
+```bash
+#!/bin/bash
+exec "/Applications/Multica.app/Contents/Resources/app.asar.unpacked/resources/bin/multica" "$@"
+```
+
+认证由 CLI 自己从本机读取，不需要 `MULTICA_*` 环境变量。换机器或重装 Multica.app 后要重建这个脚本。
+
+**边界**：默认只给「读 + 回评论」。建单、改状态、改负责人、删单、改智能体/小队/自动任务，全部要先问。规则写在 `src/speech/claude_engine.py` 的 `_MULTICA_RULES`，随系统提示词每轮注入。
+
+**已知限制**：`multica chat` 在非 chat 会话下没有权限，聊天室方向不走；回评论必须先写临时文件到当前目录再 `--content-file`（CLI 拒绝工作目录之外的路径）。
 
 ---
 

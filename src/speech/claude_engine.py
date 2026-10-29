@@ -66,6 +66,25 @@ _ENGINE_RULES = (
     "4. 基于分析结果直接语音回复。以上都是预授权，一步完成，不中间问用户。"
 )
 
+# Multica 工作区（WS-261）：只给「读 issue + 回评论」这一档权限，其余先问
+_MULTICA_RULES = (
+    "---\n"
+    "## Multica 工作区\n\n"
+    "工作区名：参宿一（issue 前缀 WS）。命令行：`multica`（已在 PATH 里）。\n\n"
+    "- 查工作区：`multica workspace list --output json`\n"
+    "- 查单：`multica issue list --output json --limit 30`"
+    "（只看在办的加 `--status in_progress`；返回里 `has_more` 为 true 时用 `--offset` 翻页）\n"
+    "- 看单：`multica issue get WS-260 --output json`\n"
+    "- 看评论：`multica issue comment list WS-260 --output json`\n"
+    "- 回评论：先把内容写到当前目录（比如 ./reply.md）再发"
+    "——临时文件必须留在当前目录，CLI 默认拒绝工作目录之外的路径，别用 /tmp：\n"
+    "  `multica issue comment add WS-260 --content-file ./reply.md`\n"
+    "  长文本不要用 --content 直接传。\n\n"
+    "只做 issue 的读与回评论。不要创建、修改、删除、关闭 issue，不要改状态/负责人/优先级/项目，"
+    "不要碰智能体、小队、自动任务、权限，不要对外发消息，不要花钱。超出这个范围先问先生。\n"
+    "不要用 `multica chat`（它只读当前会话，你没有权限）。不要模拟鼠标键盘去点 Multica 界面。"
+)
+
 # 强制用完整 SOUL（对比/回滚用）
 _FULL_SOUL_ENV = "CLAUDE_VOICE_FULL_SOUL"
 _PERSONA_BUDGET = 2000
@@ -94,8 +113,8 @@ def _load_compact_persona() -> str:
         return ""
 
 
-def _build_system_prompt() -> str:
-    """拼接系统提示词：精简人设（默认）+ 引擎规则；可用全文 SOUL 覆盖。
+def _build_persona_prompt() -> str:
+    """人设 + 引擎规则（不含 Multica 规则）。
 
     整段 SOUL 约 23K 字符，每轮都要过一遍 prefill，是首 token 慢的主因之一。
     默认只取顶部 ~2000 字符的 persona（persona_loader），需要对比或回滚时设
@@ -123,6 +142,11 @@ def _build_system_prompt() -> str:
         "回复简洁，适合语音播报。称呼用户为\"先生\"。"
         "用户说什么语言，你就用什么语言回复。"
     )
+
+
+def _build_system_prompt() -> str:
+    """人设 + 引擎规则 + Multica 工作区规则（所有分支都带上 Multica）。"""
+    return f"{_build_persona_prompt()}\n\n{_MULTICA_RULES}"
 
 
 class ClaudeEngine:
