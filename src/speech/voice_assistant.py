@@ -3085,7 +3085,7 @@ class VoiceAssistant:
 
                     if _ep or (
                         recognition_result
-                        and silence_duration > _env_float("VOICE_ASSISTANT_SILENCE_DURATION_SECONDS", 1.5)
+                        and silence_duration > _env_float("VOICE_ASSISTANT_SILENCE_DURATION_SECONDS", 1.0)
                     ):
                         if recognition_result:
                             should_suppress = self._suppress_recognition_until_tts_done
@@ -3610,7 +3610,10 @@ class VoiceAssistant:
             # 从而把"等整段说完"降到"等第一句"。
             from tts import _tts_playing
 
-            _TTS_DEBOUNCE_SEC = 1.5
+            # 无标点输出的等待时长：默认 0.8s（原硬编码 1.5s），可用 .env 调
+            _TTS_DEBOUNCE_SEC = _env_float(
+                "VOICE_ASSISTANT_TTS_DEBOUNCE_SECONDS", 0.8
+            )
             _TTS_SENT_END = "。！？!?；;…\n"
 
             synth_queue = queue.Queue()

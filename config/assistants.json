@@ -1,8 +1,8 @@
 {
     "engine_comment": "主脑引擎。claude-code=Claude Code CLI（默认），hermes/openclaw=外部 agent 运行时（需对应 bridge 模块，不可用时自动回退 Claude Code）",
     "engine": "claude-code",
-    "fastMode_comment": "是否启用快路径模式：true 时轻量对话先走 Control Center 配置的快模型，重任务再升级到 agent；可降低响应延迟，但因路由/人设/记忆注入会额外消耗 token，通常约为普通 agent-only 模式的 1.2~1.7 倍。",
-    "fastMode": true,
+    "fastMode_comment": "是否启用快路径模式：true 时轻量对话先走 Control Center 配置的快模型，重任务再升级到 agent。注意：快路径代码（src/intelligence/fast_path*.py、model_store.py）已于 commit bc2c8b0（2026-08-02 删除 intelligence/ 死代码）移除，当前置 true 只会在启动时 ImportError 后静默回退 agent，等于无效。恢复快路径需连同这三个模块一起还原并补测试，之后再改回 true。",
+    "fastMode": false,
     "default": "jarvis",
     "overlay_debug_mode": false,
     "dock_autohide_on_wake_comment": "true 时助手激活期自动隐藏系统 Dock，退回待机还原（仅 macOS）",

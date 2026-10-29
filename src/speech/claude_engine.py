@@ -17,6 +17,7 @@ import logging
 import os
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -48,26 +49,72 @@ def _load_soul() -> str:
     return ""
 
 
+# 引擎规则（人格之外的部分）：与人格拼接后作为 --append-system-prompt
+_ENGINE_RULES = (
+    "---\n"
+    "## 引擎规则\n\n"
+    "不要执行每日简报协议。\n"
+    "你可以使用 Bash、WebSearch、Read、Write 等工具完成用户指令。\n"
+    "回复适合语音播报，不要 markdown、列表符号、emoji。\n\n"
+    "摄像头与视觉：当用户需要你看他/分析画面时，直接用 Bash 执行，不需要额外确认：\n"
+    "1. TOKEN=$(cat data/.api_token) && "
+    "curl -sS \"http://127.0.0.1:18790/camera/snapshot?token=$TOKEN\" "
+    "-o /tmp/jarvis_cam.jpg\n"
+    "2. 用 Read 工具读取 /tmp/jarvis_cam.jpg，直接分析图像内容\n"
+    "3. 如果你的模型不支持图像识别，则用 bash scripts/vision_analyze.sh "
+    "/tmp/jarvis_cam.jpg \"用户的问题\" 调用本地视觉模型\n"
+    "4. 基于分析结果直接语音回复。以上都是预授权，一步完成，不中间问用户。"
+)
+
+# 强制用完整 SOUL（对比/回滚用）
+_FULL_SOUL_ENV = "CLAUDE_VOICE_FULL_SOUL"
+_PERSONA_BUDGET = 2000
+
+
+def _use_full_soul() -> bool:
+    return os.environ.get(_FULL_SOUL_ENV, "").strip().lower() in (
+        "1", "true", "yes", "on", "y",
+    )
+
+
+def _load_compact_persona() -> str:
+    """取 SOUL 顶部精简人设；不可用时返回空串。"""
+    try:
+        from .persona_loader import load_persona
+    except Exception:
+        try:
+            from persona_loader import load_persona
+        except Exception as e:  # noqa: BLE001 — 人设精简是优化项，失败回退全文
+            logger.warning(f"精简人设模块不可用: {e}")
+            return ""
+    try:
+        return load_persona("claude-code", "jarvis", budget=_PERSONA_BUDGET)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"精简人设加载失败: {e}")
+        return ""
+
+
 def _build_system_prompt() -> str:
-    """拼接完整系统提示词：SOUL 人格 + 引擎规则。"""
+    """拼接系统提示词：精简人设（默认）+ 引擎规则；可用全文 SOUL 覆盖。
+
+    整段 SOUL 约 23K 字符，每轮都要过一遍 prefill，是首 token 慢的主因之一。
+    默认只取顶部 ~2000 字符的 persona（persona_loader），需要对比或回滚时设
+    CLAUDE_VOICE_FULL_SOUL=1 走完整 SOUL。
+    """
+    if _use_full_soul():
+        soul = _load_soul()
+        if soul:
+            logger.info(f"系统提示: 使用完整 SOUL（{len(soul)} 字符，{_FULL_SOUL_ENV}=1）")
+            return f"{soul}\n\n{_ENGINE_RULES}"
+    else:
+        persona = _load_compact_persona()
+        if persona:
+            logger.info(f"精简人设已注入: {len(persona)} 字符（未使用完整 SOUL）")
+            return f"{persona}\n\n{_ENGINE_RULES}"
+
     soul = _load_soul()
     if soul:
-        return (
-            f"{soul}\n\n"
-            "---\n"
-            "## 引擎规则\n\n"
-            "不要执行每日简报协议。\n"
-            "你可以使用 Bash、WebSearch、Read、Write 等工具完成用户指令。\n"
-            "回复适合语音播报，不要 markdown、列表符号、emoji。\n\n"
-            "摄像头与视觉：当用户需要你看他/分析画面时，直接用 Bash 执行，不需要额外确认：\n"
-            "1. TOKEN=$(cat data/.api_token) && "
-            "curl -sS \"http://127.0.0.1:18790/camera/snapshot?token=$TOKEN\" "
-            "-o /tmp/jarvis_cam.jpg\n"
-            "2. 用 Read 工具读取 /tmp/jarvis_cam.jpg，直接分析图像内容\n"
-            "3. 如果你的模型不支持图像识别，则用 bash scripts/vision_analyze.sh "
-            "/tmp/jarvis_cam.jpg \"用户的问题\" 调用本地视觉模型\n"
-            "4. 基于分析结果直接语音回复。以上都是预授权，一步完成，不中间问用户。"
-        )
+        return f"{soul}\n\n{_ENGINE_RULES}"
     # Fallback: SOUL 不可用时
     return (
         "你是贾维斯 (J.A.R.V.I.S.)，Luzhiyang 的 AI 智能体助手。"
@@ -168,8 +215,11 @@ class ClaudeEngine:
         prompt = self._build_context(text)
 
         # 构建命令
+        # --include-partial-messages：让 CLI 把模型逐字生成的 content_block_delta
+        # 也吐出来，TTS 才能在整段生成完之前开口（不加则只有整段 assistant 消息）。
         cmd = [_CLAUDE_BIN, "-p", prompt, "--model", self.model,
                "--output-format", "stream-json", "--verbose",
+               "--include-partial-messages",
                "--bare",
                "--permission-mode", "bypassPermissions",
                "--append-system-prompt", _build_system_prompt()]
@@ -190,8 +240,35 @@ class ClaudeEngine:
                 text=True,
             )
 
-            full_text_parts = []
+            # 文本来源分三路，收尾时按优先级取：
+            #   partial_parts   ← stream_event/content_block_delta（真正的逐字流）
+            #   assistant_parts ← assistant 整条消息（无 partial 时的回退）
+            #   result_text     ← result 事件（最后兜底）
+            partial_parts: list[str] = []
+            assistant_parts: list[str] = []
+            result_text = ""
+            partial_seen = False
             started = False
+            first_token_at: float | None = None
+            started_at = time.monotonic()
+
+            def _emit_text(chunk: str) -> None:
+                """把一段文本交给上层（首次触发 on_start）。"""
+                nonlocal started, first_token_at
+                if first_token_at is None:
+                    first_token_at = time.monotonic()
+                if not started:
+                    started = True
+                    if on_start:
+                        try:
+                            on_start()
+                        except Exception:
+                            pass
+                if on_chunk:
+                    try:
+                        on_chunk(chunk)
+                    except Exception:
+                        pass
 
             for line in iter(proc.stdout.readline, ""):
                 if self._aborted:
@@ -214,32 +291,32 @@ class ClaudeEngine:
                 if event_type == "system":
                     continue
 
-                # assistant 消息
-                if event_type == "assistant":
-                    msg = event.get("message", {})
-                    contents = msg.get("content", [])
+                # ── 真流式：模型逐字生成的文本增量 ──
+                if event_type == "stream_event":
+                    inner = event.get("event") or {}
+                    if inner.get("type") == "content_block_delta":
+                        delta = inner.get("delta") or {}
+                        if delta.get("type") == "text_delta":
+                            piece = delta.get("text") or ""
+                            if piece:
+                                partial_seen = True
+                                partial_parts.append(piece)
+                                _emit_text(piece)
+                    # 其余流事件（message_start / content_block_start /
+                    # input_json_delta / message_stop 等）语音层用不到
+                    continue
 
-                    for block in contents:
+                # assistant 整条消息：只在没有 partial 时取文本（否则同一段
+                # 会被重复朗读）；tool_use 始终从这里取（input 已完整）。
+                if event_type == "assistant":
+                    msg = event.get("message") or {}
+                    for block in msg.get("content") or []:
                         block_type = block.get("type", "")
                         text_content = block.get("text", "")
-                        thinking_content = block.get("thinking", "")
 
-                        if text_content:
-                            full_text_parts.append(text_content)
-
-                            if not started:
-                                started = True
-                                if on_start:
-                                    try:
-                                        on_start()
-                                    except Exception:
-                                        pass
-
-                            if on_chunk:
-                                try:
-                                    on_chunk(text_content)
-                                except Exception:
-                                    pass
+                        if text_content and not partial_seen:
+                            assistant_parts.append(text_content)
+                            _emit_text(text_content)
 
                         if block_type == "tool_use":
                             if on_tool_call:
@@ -250,10 +327,31 @@ class ClaudeEngine:
                                     )
                                 except Exception:
                                     pass
+                    continue
+
+                # result：整段回复的最终兜底
+                if event_type == "result":
+                    result_value = event.get("result")
+                    if isinstance(result_value, str):
+                        result_text = result_value
+                    continue
 
             proc.wait(timeout=60)
 
-            full_text = "".join(full_text_parts).strip()
+            if partial_seen:
+                full_text = "".join(partial_parts)
+            elif assistant_parts:
+                full_text = "".join(assistant_parts)
+            else:
+                full_text = result_text
+            full_text = full_text.strip()
+
+            elapsed = time.monotonic() - started_at
+            ttft = (
+                f"{first_token_at - started_at:.2f}s"
+                if first_token_at is not None else "n/a"
+            )
+            logger.info(f"[延迟] 首 token {ttft} / 总 {elapsed:.2f}s")
 
             if on_end:
                 try:

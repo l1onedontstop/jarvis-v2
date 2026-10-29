@@ -137,7 +137,10 @@ else
 fi
 
 # ── 主脑引擎自愈：engine=hermes 时确保各角色 Hermes 网关在跑 ───────────
-ENGINE=$("$VENV_PYTHON" -c "import json;print((json.load(open('${PROJECT_DIR}/assistants.json')).get('engine') or 'openclaw').strip().lower())" 2>/dev/null || echo openclaw)
+# 配置真源是 config/assistants.json；根目录旧副本（若存在）作为 fallback。
+ASSISTANTS_CFG="${PROJECT_DIR}/config/assistants.json"
+[ -f "$ASSISTANTS_CFG" ] || ASSISTANTS_CFG="${PROJECT_DIR}/assistants.json"
+ENGINE=$("$VENV_PYTHON" -c "import json;print((json.load(open('${ASSISTANTS_CFG}')).get('engine') or 'claude-code').strip().lower())" 2>/dev/null || echo claude-code)
 HERMES_PIDS_FILE="${PROJECT_DIR}/.hermes_gateways.pids"
 if [ "$ENGINE" = "hermes" ]; then
     echo "[引擎] hermes：校验各角色网关…"
