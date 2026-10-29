@@ -74,13 +74,25 @@ else
 fi
 
 # 清理已有的语音助手进程（避免重启后出现多个实例）
+# 注意：主进程由本脚本 exec 启动，cmdline 是相对路径 `src/main.py`，不含项目绝对
+# 路径；只按 "${PROJECT_DIR}/src/main.py" 匹配永远找不到它。这里按 "src/main.py"
+# 找 PID，再用进程 cwd 确认是本项目，避免误杀别的项目。
+_jarvis_pids() {
+    local pid cwd
+    for pid in $(pgrep -f "src/main.py" 2>/dev/null); do
+        [ "$pid" = "$$" ] && continue
+        cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+        [ "$cwd" = "${PROJECT_DIR}" ] && echo "$pid"
+    done
+}
+
 echo "清理已有的语音助手进程..."
-PIDS=$(pgrep -f "${PROJECT_DIR}/src/main.py" 2>/dev/null)
+PIDS=$(_jarvis_pids)
 if [ -n "$PIDS" ]; then
     echo "  停止旧的语音助手进程: $PIDS"
     kill $PIDS 2>/dev/null
     for _ in 1 2 3 4 5; do
-        REMAINING_PIDS=$(pgrep -f "${PROJECT_DIR}/src/main.py" 2>/dev/null)
+        REMAINING_PIDS=$(_jarvis_pids)
         [ -z "$REMAINING_PIDS" ] && break
         sleep 1
     done
