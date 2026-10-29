@@ -152,3 +152,9 @@ data/.api_token
 src/data/
 logs/
 .claude/
+
+# 运行时状态（supervisor/子进程 pid、启动锁），见 scripts/start.sh
+run/
+
+# 本机 MCP 工具配置（npx ruflo），与项目代码无关，不入库
+.mcp.json

@@ -38,7 +38,11 @@ def _detect_best_provider() -> str:
     return "coreml"
 
 _assistant_instance = None
-PID_FILE = os.path.join(tempfile.gettempdir(), "voice_assistant.pid")
+# PID 文件放在项目 run/ 下，而不是 tempfile.gettempdir()：不同启动方式的 TMPDIR
+# 可能不同（Control Center / 手动 / launchd / 沙箱），按 TMPDIR 落盘会让两个实例
+# 互相看不见，单例检查形同虚设。
+_PID_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PID_FILE = os.path.join(_PID_ROOT, "run", "voice_assistant.pid")
 API_PORT = 18790
 _API_TOKEN: str | None = None
 
@@ -762,9 +766,9 @@ class VoiceAssistant:
                 if SystemAudioAEC is None or create_system_audio_reference_provider is None:
                     raise RuntimeError("system_audio_aec 模块不可用")
                 helper = os.getenv("VOICE_ASSISTANT_SYSTEM_AEC_HELPER") or None
-                project_root = os.path.abspath(
-                    os.path.join(os.path.dirname(__file__), "..")
-                )
+                # 必须用项目根 ~/jarvis-v2；原写法只退到 src/，helper 会被找成
+                # src/native/macos_system_audio_capture（永远不存在）。
+                project_root = _PROJECT_DIR
                 reference_provider = create_system_audio_reference_provider(
                     project_root=project_root,
                     helper_path=helper,
@@ -3982,6 +3986,14 @@ class VoiceAssistant:
             print(f"[重启] 错误: 找不到启动脚本 {script_path}")
             return
 
+        # 由 scripts/start.sh 监督进程拉起时（JARVIS_SUPERVISED=1）：不需要自己再
+        # 拉起一份 start.sh——那会和 supervisor 抢锁、多出一个等待进程。直接退出，
+        # supervisor 会按退出码重启一个干净实例。
+        if os.environ.get("JARVIS_SUPERVISED") == "1":
+            print("[重启] 由 supervisor 托管，退出当前实例等待其重启。")
+            time.sleep(0.3)
+            os._exit(0)
+
         print(f"[重启] 执行脚本: {script_path}")
 
         try:
@@ -4186,6 +4198,7 @@ def main():
     # 两个新进程可能同时卡在慢构造里、都读到旧(已死)PID、都判无需杀、都写 PID，
     # 双双存活（"重启出现 2 个进程"的根因）。
     _enforce_single_instance()
+    os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 

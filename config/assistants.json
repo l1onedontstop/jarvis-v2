@@ -20,7 +20,7 @@
                 "tts": "jarvis_v2_onnx_lang_sch"
             },
             "keywords_file": "keywords/jarvis.txt",
-            "asr_mode": "offline",
+            "asr_mode": "streaming",
             "tts_configs": {
                 "jarvis": {
                     "metallic": {

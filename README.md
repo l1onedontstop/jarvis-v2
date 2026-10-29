@@ -65,6 +65,17 @@ python3 scripts/enroll_speaker.py
 
 说 **"Jarvis"** 或 **"贾维斯"** 唤醒。
 
+启动统一走 `scripts/start.sh`（单实例 supervisor）：同一时刻只会有一个实例，
+第二个调用者只等待不重复拉起；每次拉起/退出都记进 `logs/supervisor.log`
+（pid、exit code、信号名、运行时长），非正常退出按 2s→60s 指数退避自动重启。
+运行日志在 `logs/` 下有上限：`jarvis_run.log`（10MB × 5 轮转）、
+`jarvis_diag.log`（仅 error，2MB × 3）、`console_*.log`（每进程一份，保留 10 份）。
+
+```bash
+./scripts/start.sh --status   # 看 supervisor / 子进程 / 18790 端口
+./scripts/start.sh --stop     # 停 supervisor 与子进程
+```
+
 默认贾维斯 TTS 使用 `jarvis_v2_onnx_lang_sch`，模型目录为
 `models/jarvis-v2-melotts-onnx-lang-sch/`。模型来源为 ModelScope 数据集
 `rubintry/jarvis` 中的 `jarvis-v2-melotts-onnx-lang-sch.zip`；模型文件不会提交到仓库。

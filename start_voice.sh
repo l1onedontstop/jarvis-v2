@@ -24,6 +24,7 @@ for f in config/keywords/*.txt; do
     ln -sf "../$f" "keywords/$(basename $f)" 2>/dev/null || true
 done
 
-# 启动语音助手
+# 启动语音助手 —— 统一走 scripts/start.sh（单实例 supervisor），
+# 不要在这里直接跑 src/main.py，否则会绕过锁和自动恢复。
 echo "⚡ 启动贾维斯 v2（语音模式）..."
-python3 src/main.py "$@"
+exec ./scripts/start.sh "$@"

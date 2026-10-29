@@ -40,6 +40,11 @@ class CameraController:
         self._lock = threading.Lock()
         self._ffmpeg = self._find_ffmpeg()
         self._available = self._ffmpeg is not None and platform.system() == "Darwin"
+        # 熔断：macOS 未授权/摄像头被占用时 avfoundation 不会报错，而是一帧都不给、
+        # 一路挂到超时。连续失败 2 次就本进程内停用抓帧，避免每轮都白等 8 秒。
+        self._disabled = False
+        self._consecutive_failures = 0
+        self._max_consecutive_failures = 2
 
         if self._available:
             print(f"[摄像头] ffmpeg 可用，按需抓帧已就绪: {self._ffmpeg}")
@@ -59,11 +64,25 @@ class CameraController:
         return shutil.which("ffmpeg")
 
     def is_available(self) -> bool:
-        return self._available
+        return self._available and not self._disabled
+
+    def _record_failure(self, reason: str) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self._max_consecutive_failures and not self._disabled:
+            self._disabled = True
+            logger.warning(
+                "[摄像头] 连续 %d 次抓帧失败（%s），本次运行内停用抓帧。"
+                "排查：系统设置 → 隐私与安全性 → 摄像头，确认拉起本进程的 App"
+                "（控制中心/终端）已勾选授权，且摄像头未被其他程序占用。",
+                self._consecutive_failures,
+                reason,
+            )
 
     def capture(self, out_path: str):
         """抓一帧到 out_path（JPEG）。成功返回 out_path，失败/超时返回 None。串行、幂等。"""
         if not self._available:
+            return None
+        if self._disabled:
             return None
         with self._lock:
             try:
@@ -89,18 +108,22 @@ class CameraController:
                 )
             except subprocess.TimeoutExpired:
                 logger.warning("[摄像头] 抓帧超时（多半是摄像头未授权或被占用）")
+                self._record_failure("超时")
                 return None
             except Exception as e:
                 logger.warning("[摄像头] 抓帧异常: %s", e)
+                self._record_failure(str(e))
                 return None
 
             if (r.returncode == 0 and os.path.exists(out_path)
                     and os.path.getsize(out_path) > 0):
+                self._consecutive_failures = 0
                 return out_path
             logger.warning(
                 "[摄像头] 抓帧失败: rc=%s err=%s",
                 r.returncode, (r.stderr or "").strip()[:300],
             )
+            self._record_failure(f"rc={r.returncode}")
             return None
 
 

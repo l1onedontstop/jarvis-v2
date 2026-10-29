@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  开机自启模板 —— **默认不安装**（WS-260 第 6 项，等董事长决定）。
+
+  麦克风/摄像头常开有隐私影响，所以是否随登录自动启动由董事长拍板。
+  决定要的话：
+
+    cp scripts/launchd/com.luzhiyang.jarvis.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.luzhiyang.jarvis.plist
+
+  取消：
+
+    launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.luzhiyang.jarvis.plist
+
+  说明：
+  - KeepAlive=false：进程存活由 scripts/start.sh 的 supervisor 负责；launchd 只在
+    登录时拉起一次，避免两套重启机制互相打架（start.sh 的 mkdir 锁也会兜住
+    Control Center 同时启动的情况，第二个调用者只等待不重复拉起）。
+  - StandardOutPath/StandardErrorPath 只是 launchd 侧的兜底，真正的运行日志在
+    ~/jarvis-v2/logs/（console_*.log / supervisor.log / jarvis_run.log）。
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.luzhiyang.jarvis</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/luzhiyang/jarvis-v2/scripts/start.sh</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/luzhiyang/jarvis-v2</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/Users/luzhiyang/jarvis-v2/logs/launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/luzhiyang/jarvis-v2/logs/launchd.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>
