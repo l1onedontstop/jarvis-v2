@@ -127,9 +127,32 @@ release_lock() {
     [ "$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)" = "$$" ] && rm -f "$SUPERVISOR_PID_FILE"
 }
 
+healthy_child_pid() {
+    local child_pid port_pid
+    child_pid=$(cat "$CHILD_PID_FILE" 2>/dev/null | tr -d '[:space:]')
+    case "$child_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$child_pid" 2>/dev/null || return 1
+
+    local jarvis_pid
+    for jarvis_pid in $(_jarvis_pids); do
+        [ "$jarvis_pid" = "$child_pid" ] || continue
+        for port_pid in $(lsof -ti:18790 2>/dev/null); do
+            [ "$port_pid" = "$child_pid" ] && echo "$child_pid" && return 0
+        done
+    done
+    return 1
+}
+
 # ── 一次性清理 / 预检 ────────────────────────────────────────────
 cleanup_ports_and_processes() {
-    local pids
+    local pids healthy_pid
+    healthy_pid=$(healthy_child_pid || true)
+    if [ -n "$healthy_pid" ]; then
+        echo "检测到健康 child (pid=$healthy_pid)，跳过端口/进程清理"
+        return 0
+    fi
     echo "清理占用端口的进程..."
     for port in 17888 17889 18790; do
         pids=$(lsof -ti:$port 2>/dev/null)
@@ -345,7 +368,12 @@ while ! acquire_lock; do
 done
 
 STOP_REQUESTED=0
-CHILD_PID=""
+CHILD_PID=$(healthy_child_pid || true)
+if [ -n "$CHILD_PID" ]; then
+    log "接管健康子进程 pid=$CHILD_PID，跳过启动前清理"
+else
+    cleanup_ports_and_processes
+fi
 on_stop() {
     STOP_REQUESTED=1
     log "收到退出信号，停止 supervisor"
@@ -374,7 +402,6 @@ trap '' HUP
 # ── 一次性预检 ──────────────────────────────────────────────────
 merge_keywords
 echo ""
-cleanup_ports_and_processes
 launch_overlay || { log "找不到 overlay，启动中止"; exit 1; }
 if ! provision_engine; then
     log "引擎预检失败，启动中止"
@@ -392,17 +419,23 @@ HOUR_RESTARTS=0
 
 while :; do
     prune_console_logs
-    # 子进程日志名带 pid，避免和 supervisor 自己的 console 文件同秒重名
-    CHILD_LOG="${LOG_DIR}/console_$(date +%Y%m%d_%H%M%S)_$$.log"
-    ln -sfn "$CHILD_LOG" "${LOG_DIR}/console_latest.log" 2>/dev/null
+    if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+        CHILD_START=$(date +%s)
+        CHILD_LOG=""
+        log "继续监督已接管的子进程 pid=$CHILD_PID"
+    else
+        # 子进程日志名带 pid，避免和 supervisor 自己的 console 文件同秒重名
+        CHILD_LOG="${LOG_DIR}/console_$(date +%Y%m%d_%H%M%S)_$$.log"
+        ln -sfn "$CHILD_LOG" "${LOG_DIR}/console_latest.log" 2>/dev/null
 
-    CHILD_START=$(date +%s)
-    log "拉起子进程: ${VENV_PYTHON} -u src/main.py --provider ${PROVIDER} ${PASSTHRU[*]:-}"
-    # JARVIS_SUPERVISED：告知子进程"有人监督"，其内部重启指令只退出、不再自拉一份
-    JARVIS_SUPERVISED=1 "$VENV_PYTHON" -u src/main.py --provider "$PROVIDER" ${PASSTHRU[@]+"${PASSTHRU[@]}"} >>"$CHILD_LOG" 2>&1 &
-    CHILD_PID=$!
-    echo "$CHILD_PID" > "$CHILD_PID_FILE"
-    log "子进程 pid=${CHILD_PID} 已启动，console=${CHILD_LOG}"
+        CHILD_START=$(date +%s)
+        log "拉起子进程: ${VENV_PYTHON} -u src/main.py --provider ${PROVIDER} ${PASSTHRU[*]:-}"
+        # JARVIS_SUPERVISED：告知子进程"有人监督"，其内部重启指令只退出、不再自拉一份
+        JARVIS_SUPERVISED=1 "$VENV_PYTHON" -u src/main.py --provider "$PROVIDER" ${PASSTHRU[@]+"${PASSTHRU[@]}"} >>"$CHILD_LOG" 2>&1 &
+        CHILD_PID=$!
+        echo "$CHILD_PID" > "$CHILD_PID_FILE"
+        log "子进程 pid=${CHILD_PID} 已启动，console=${CHILD_LOG}"
+    fi
 
     while kill -0 "$CHILD_PID" 2>/dev/null; do
         sleep 5
