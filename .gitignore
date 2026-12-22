@@ -164,3 +164,12 @@ apps/hud-runtime/
 apps/control_center/
 apps/assistant_overlay/
 
+
+# Optimization runtime artifacts
+data/action_runtime/
+data/annotated/
+data/asr_ab_audio/
+data/asr_ab_results.json
+data/asr_ab_log.jsonl
+data/voice_context/
+

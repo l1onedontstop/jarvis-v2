@@ -71,6 +71,13 @@ function createWindow() {
   });
   win.setIgnoreMouseEvents(true);
   win.setAlwaysOnTop(true, "screen-saver");
+  try {
+    // Exclude HUD from screen captures/screenshots (WDA_EXCLUDEFROMCAPTURE on Windows)
+    // so screen-reading tools never capture our own overlay. Set env to 0 to disable.
+    if (process.env.JARVIS_HUD_CAPTURE_PROTECTION !== "0") {
+      win.setContentProtection(true);
+    }
+  } catch {}
   win.setBounds({ x, y, width, height });
   win.loadFile(path.join(__dirname, "index.html"));
   win.once("ready-to-show", () => {
