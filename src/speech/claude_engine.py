@@ -1,0 +1,424 @@
+"""
+Claude Engine v2 — 持久会话智能体引擎
+
+实现与 OpenClaw/hermes 桥接兼容的 send_and_wait_stream 接口。
+
+关键改进：
+- 用 --session-id + --resume 保持跨轮上下文（v1 的 ClaudeSession 能力）
+- 用 --bare 跳过 hooks（3s 冷启动）
+- 用 stream-json 流式输出（支持 TTS 句级播报 + 工具调用检测）
+- 注入跨会话持久上下文（voice_context_store + history_reader）
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+_CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
+_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5")
+_PROJECT_DIR = Path(__file__).resolve().parent.parent.parent
+
+# ── System Prompt — 从 SOUL.md 加载角色圣经 ─────────────────
+
+_SOUL_PATH = _PROJECT_DIR / "prompts" / "jarvis" / "SOUL.md"
+_SOUL_CACHE: str | None = None
+
+
+def _load_soul() -> str:
+    """加载 SOUL.md 角色圣经。缓存到内存，只读一次。"""
+    global _SOUL_CACHE
+    if _SOUL_CACHE is not None:
+        return _SOUL_CACHE
+    try:
+        if _SOUL_PATH.exists():
+            _SOUL_CACHE = _SOUL_PATH.read_text(encoding="utf-8").strip()
+            logger.info(f"SOUL 已加载: {len(_SOUL_CACHE)} 字符")
+            return _SOUL_CACHE
+    except Exception as e:
+        logger.warning(f"SOUL 加载失败: {e}")
+    _SOUL_CACHE = ""
+    return ""
+
+
+# 引擎规则（人格之外的部分）：与人格拼接后作为 --append-system-prompt
+_ENGINE_RULES = (
+    "---\n"
+    "## 引擎规则\n\n"
+    "不要执行每日简报协议。\n"
+    "你可以使用 Bash、WebSearch、Read、Write 等工具完成用户指令。\n"
+    "回复适合语音播报，不要 markdown、列表符号、emoji。\n\n"
+    "摄像头与视觉：当用户需要你看他/分析画面时，直接用 Bash 执行，不需要额外确认：\n"
+    "1. TOKEN=$(cat data/.api_token) && "
+    "curl -sS \"http://127.0.0.1:18790/camera/snapshot?token=$TOKEN\" "
+    "-o /tmp/jarvis_cam.jpg\n"
+    "2. 用 Read 工具读取 /tmp/jarvis_cam.jpg，直接分析图像内容\n"
+    "3. 如果你的模型不支持图像识别，则用 bash scripts/vision_analyze.sh "
+    "/tmp/jarvis_cam.jpg \"用户的问题\" 调用本地视觉模型\n"
+    "4. 基于分析结果直接语音回复。以上都是预授权，一步完成，不中间问用户。"
+)
+
+# Multica 工作区（WS-261）：只给「读 issue + 回评论」这一档权限，其余先问
+_MULTICA_RULES = (
+    "---\n"
+    "## Multica 工作区\n\n"
+    "工作区名：参宿一（issue 前缀 WS）。命令行：`multica`（已在 PATH 里）。\n\n"
+    "- 查工作区：`multica workspace list --output json`\n"
+    "- 查单：`multica issue list --output json --limit 30`"
+    "（只看在办的加 `--status in_progress`；返回里 `has_more` 为 true 时用 `--offset` 翻页）\n"
+    "- 看单：`multica issue get WS-260 --output json`\n"
+    "- 看评论：`multica issue comment list WS-260 --output json`\n"
+    "- 回评论：先把内容写到当前目录（比如 ./reply.md）再发"
+    "——临时文件必须留在当前目录，CLI 默认拒绝工作目录之外的路径，别用 /tmp：\n"
+    "  `multica issue comment add WS-260 --content-file ./reply.md`\n"
+    "  长文本不要用 --content 直接传。\n\n"
+    "只做 issue 的读与回评论。不要创建、修改、删除、关闭 issue，不要改状态/负责人/优先级/项目，"
+    "不要碰智能体、小队、自动任务、权限，不要对外发消息，不要花钱。超出这个范围先问先生。\n"
+    "不要用 `multica chat`（它只读当前会话，你没有权限）。不要模拟鼠标键盘去点 Multica 界面。"
+)
+
+# 强制用完整 SOUL（对比/回滚用）
+_FULL_SOUL_ENV = "CLAUDE_VOICE_FULL_SOUL"
+_PERSONA_BUDGET = 2000
+
+
+def _use_full_soul() -> bool:
+    return os.environ.get(_FULL_SOUL_ENV, "").strip().lower() in (
+        "1", "true", "yes", "on", "y",
+    )
+
+
+def _load_compact_persona() -> str:
+    """取 SOUL 顶部精简人设；不可用时返回空串。"""
+    try:
+        from .persona_loader import load_persona
+    except Exception:
+        try:
+            from persona_loader import load_persona
+        except Exception as e:  # noqa: BLE001 — 人设精简是优化项，失败回退全文
+            logger.warning(f"精简人设模块不可用: {e}")
+            return ""
+    try:
+        return load_persona("claude-code", "jarvis", budget=_PERSONA_BUDGET)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"精简人设加载失败: {e}")
+        return ""
+
+
+def _build_persona_prompt() -> str:
+    """人设 + 引擎规则（不含 Multica 规则）。
+
+    整段 SOUL 约 23K 字符，每轮都要过一遍 prefill，是首 token 慢的主因之一。
+    默认只取顶部 ~2000 字符的 persona（persona_loader），需要对比或回滚时设
+    CLAUDE_VOICE_FULL_SOUL=1 走完整 SOUL。
+    """
+    if _use_full_soul():
+        soul = _load_soul()
+        if soul:
+            logger.info(f"系统提示: 使用完整 SOUL（{len(soul)} 字符，{_FULL_SOUL_ENV}=1）")
+            return f"{soul}\n\n{_ENGINE_RULES}"
+    else:
+        persona = _load_compact_persona()
+        if persona:
+            logger.info(f"精简人设已注入: {len(persona)} 字符（未使用完整 SOUL）")
+            return f"{persona}\n\n{_ENGINE_RULES}"
+
+    soul = _load_soul()
+    if soul:
+        return f"{soul}\n\n{_ENGINE_RULES}"
+    # Fallback: SOUL 不可用时
+    return (
+        "你是贾维斯 (J.A.R.V.I.S.)，Luzhiyang 的 AI 智能体助手。"
+        "不要执行每日简报协议。"
+        "你可以使用 Bash、WebSearch、Read、Write 等工具完成用户指令。"
+        "回复简洁，适合语音播报。称呼用户为\"先生\"。"
+        "用户说什么语言，你就用什么语言回复。"
+    )
+
+
+def _build_system_prompt() -> str:
+    """人设 + 引擎规则 + Multica 工作区规则（所有分支都带上 Multica）。"""
+    return f"{_build_persona_prompt()}\n\n{_MULTICA_RULES}"
+
+
+class ClaudeEngine:
+    """持久会话 Claude 智能体引擎"""
+
+    def __init__(self, **kwargs):
+        self.model = _MODEL
+        self._ready = True
+        self._aborted = False
+        self._lock = threading.Lock()
+        self._session_id: str | None = None
+        self._call_count = 0
+        self._history_reader = None
+
+    def _ready_check(self) -> bool:
+        return self._ready
+
+    def precheck_async(self):
+        self._ready = True
+
+    def set_history_reader(self, reader):
+        """注入跨会话持久上下文读取器。"""
+        self._history_reader = reader
+
+    # ── 上下文注入 ────────────────────────────────────────
+
+    def _build_context(self, text: str) -> str:
+        """构建注入到 Agent prompt 的持久上下文前缀。"""
+        parts = []
+
+        # 1) 近期对话（voice_context_store）
+        try:
+            import voice_context_store
+            turns = voice_context_store.recent_turns("jarvis", limit=6)
+            if turns:
+                history_text = "\n".join(
+                    f"{t['role']}: {t['content'][:200]}"
+                    for t in turns
+                )
+                parts.append(
+                    "# 近期对话历史（已持久化，跨会话保留）\n"
+                    f"{history_text}"
+                )
+        except Exception:
+            pass
+
+        # 2) 长期记忆（history_reader）
+        if self._history_reader:
+            try:
+                if self._history_reader.is_available():
+                    memories = self._history_reader.search_memory(text, limit=3)
+                    if memories:
+                        mem_text = "\n".join(f"- {m[:200]}" for m in memories)
+                        parts.append(
+                            "# 相关长期记忆\n"
+                            f"{mem_text}"
+                        )
+            except Exception:
+                pass
+
+        if not parts:
+            return text
+
+        context = "\n\n".join(parts)
+        return f"{context}\n\n---\n当前用户指令: {text}"
+
+    # ── 核心接口 ──────────────────────────────────────────
+
+    def send_and_wait_stream(
+        self, text: str,
+        on_chunk=None,
+        on_start=None,
+        on_end=None,
+        on_tool_call=None,
+        force_agent_reason: str = "",
+    ):
+        """
+        发送消息，流式返回。
+        回调约定与 OpenClawBridge 相同。
+        """
+        if not text or not text.strip():
+            return None
+
+        self._aborted = False
+        self._call_count += 1
+
+        logger.info(f"Claude 会话 #{self._call_count}: {text[:60]}...")
+
+        # 注入持久上下文
+        prompt = self._build_context(text)
+
+        # 构建命令
+        # --include-partial-messages：让 CLI 把模型逐字生成的 content_block_delta
+        # 也吐出来，TTS 才能在整段生成完之前开口（不加则只有整段 assistant 消息）。
+        cmd = [_CLAUDE_BIN, "-p", prompt, "--model", self.model,
+               "--output-format", "stream-json", "--verbose",
+               "--include-partial-messages",
+               "--bare",
+               "--permission-mode", "bypassPermissions",
+               "--append-system-prompt", _build_system_prompt()]
+
+        # 持久会话
+        if self._session_id and self._call_count > 1:
+            cmd += ["--resume", self._session_id]
+        else:
+            self._session_id = str(uuid.uuid4())
+            cmd += ["--session-id", self._session_id]
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,  # 不接父进程 stdin，否则 CLI 会等输入，首字延迟飙到几十秒
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=_PROJECT_DIR,
+                text=True,
+            )
+
+            # 文本来源分三路，收尾时按优先级取：
+            #   partial_parts   ← stream_event/content_block_delta（真正的逐字流）
+            #   assistant_parts ← assistant 整条消息（无 partial 时的回退）
+            #   result_text     ← result 事件（最后兜底）
+            partial_parts: list[str] = []
+            assistant_parts: list[str] = []
+            result_text = ""
+            partial_seen = False
+            started = False
+            first_token_at: float | None = None
+            started_at = time.monotonic()
+
+            def _emit_text(chunk: str) -> None:
+                """把一段文本交给上层（首次触发 on_start）。"""
+                nonlocal started, first_token_at
+                if first_token_at is None:
+                    first_token_at = time.monotonic()
+                if not started:
+                    started = True
+                    if on_start:
+                        try:
+                            on_start()
+                        except Exception:
+                            pass
+                if on_chunk:
+                    try:
+                        on_chunk(chunk)
+                    except Exception:
+                        pass
+
+            for line in iter(proc.stdout.readline, ""):
+                if self._aborted:
+                    proc.terminate()
+                    break
+
+                line = line.strip()
+                if not line:
+                    continue
+
+                # 解析 stream-json
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                event_type = event.get("type", "")
+
+                # 跳过系统事件
+                if event_type == "system":
+                    continue
+
+                # ── 真流式：模型逐字生成的文本增量 ──
+                if event_type == "stream_event":
+                    inner = event.get("event") or {}
+                    if inner.get("type") == "content_block_delta":
+                        delta = inner.get("delta") or {}
+                        if delta.get("type") == "text_delta":
+                            piece = delta.get("text") or ""
+                            if piece:
+                                partial_seen = True
+                                partial_parts.append(piece)
+                                _emit_text(piece)
+                    # 其余流事件（message_start / content_block_start /
+                    # input_json_delta / message_stop 等）语音层用不到
+                    continue
+
+                # assistant 整条消息：只在没有 partial 时取文本（否则同一段
+                # 会被重复朗读）；tool_use 始终从这里取（input 已完整）。
+                if event_type == "assistant":
+                    msg = event.get("message") or {}
+                    for block in msg.get("content") or []:
+                        block_type = block.get("type", "")
+                        text_content = block.get("text", "")
+
+                        if text_content and not partial_seen:
+                            assistant_parts.append(text_content)
+                            _emit_text(text_content)
+
+                        if block_type == "tool_use":
+                            if on_tool_call:
+                                try:
+                                    on_tool_call(
+                                        block.get("name", ""),
+                                        block.get("input", {})
+                                    )
+                                except Exception:
+                                    pass
+                    continue
+
+                # result：整段回复的最终兜底
+                if event_type == "result":
+                    result_value = event.get("result")
+                    if isinstance(result_value, str):
+                        result_text = result_value
+                    continue
+
+            proc.wait(timeout=60)
+
+            if partial_seen:
+                full_text = "".join(partial_parts)
+            elif assistant_parts:
+                full_text = "".join(assistant_parts)
+            else:
+                full_text = result_text
+            full_text = full_text.strip()
+
+            elapsed = time.monotonic() - started_at
+            ttft = (
+                f"{first_token_at - started_at:.2f}s"
+                if first_token_at is not None else "n/a"
+            )
+            logger.info(f"[延迟] 首 token {ttft} / 总 {elapsed:.2f}s")
+
+            if on_end:
+                try:
+                    on_end(full_text)
+                except Exception:
+                    pass
+
+            return full_text
+
+        except Exception as e:
+            logger.error(f"Claude 调用失败: {e}")
+            if on_end:
+                try:
+                    on_end("")
+                except Exception:
+                    pass
+            # 重置会话（下次重新创建）
+            self._session_id = None
+            return None
+
+    def abort(self):
+        self._aborted = True
+
+    def send_stop_command(self):
+        self._aborted = True
+
+    def cancel_task(self):
+        self._aborted = True
+
+    def send_clear_command(self):
+        """清除会话上下文"""
+        self._session_id = None
+        self._call_count = 0
+
+
+# ── 工厂函数 ──────────────────────────────────────────────
+
+_engine: ClaudeEngine | None = None
+
+
+def get_bridge(**kwargs) -> ClaudeEngine:
+    global _engine
+    if _engine is None:
+        _engine = ClaudeEngine(**kwargs)
+    return _engine
