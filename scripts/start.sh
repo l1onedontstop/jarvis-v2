@@ -1,7 +1,7 @@
 #!/bin/bash
 # 贾维斯 v2 —— 唯一启动入口：单实例监督者（supervisor）
 #
-# 背景（WS-260）：以前本脚本直接 exec src/main.py，进程死掉后没人记录死因，
+# 背景：以前本脚本直接 exec src/main.py，进程死掉后没人记录死因，
 # Control Center 的 5s 轮询看门狗又会和手动启动抢实例（两套拉起机制并存）。
 # 现在统一为：
 #   - 全项目只有一个 supervisor（mkdir 原子锁）。第二个调用者不重复拉起，

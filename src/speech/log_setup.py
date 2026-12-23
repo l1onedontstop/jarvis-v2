@@ -7,7 +7,7 @@
 并让 root logger 也走（已被 Tee 的）stdout，从而把两类输出汇入同一份运行日志，
 顺序与控制台一致。每行行首统一盖 [年-月-日 时:分:秒] 时间戳。
 
-运行日志是**有上限**的（WS-260）：
+运行日志是**有上限**的：
   - logs/jarvis_run.log：全量时间线（print + logging），10MB 轮转、保留 5 份；
   - logs/jarvis_diag.log：仅 ERROR 级诊断（get_diag_logger），2MB 轮转、保留 3 份。
 不再按 PID 每次新建一个只写 ERROR 的空文件——旧实现会让 logs/ 里全是 0 字节文件，
