@@ -12,6 +12,7 @@ by the streaming ASR loop in voice_assistant.
 
 from __future__ import annotations
 
+import os
 from collections import deque
 from typing import Optional
 
@@ -20,8 +21,22 @@ import numpy as np
 FRAME_MS = 20
 LOUD_RMS = 350.0          # int16 RMS gate (quiet room mic)
 SHORT_VOICED_MS = 700.0   # commands at or below this are "short"
-SHORT_PAUSE_MS = 180.0    # 9 x 20ms frames
-LONG_PAUSE_MS = 240.0     # 12 x 20ms frames
+
+
+def _env_ms(name: str, default_ms: float) -> float:
+    try:
+        value = float(os.environ.get(name, ""))
+        return value if value > 0 else default_ms
+    except Exception:
+        return default_ms
+
+
+# 2026-12-23 trial: 180/240 ms cut Chinese commands mid-sentence ("打开计算器"
+# became "打"), and SenseVoice then hallucinated on the truncated clip. Real
+# pauses inside Chinese sentences are 200-400 ms, so wait 600/800 ms of true
+# silence (measured from the last LOUD frame, not the last text change).
+SHORT_PAUSE_MS = _env_ms("JARVIS_ENDPOINT_SHORT_MS", 600.0)
+LONG_PAUSE_MS = _env_ms("JARVIS_ENDPOINT_LONG_MS", 800.0)
 PRECOMMIT_LEAD_MS = 60.0  # pre-commit starts 60ms before the pause boundary
 MIN_VOICED_FRAMES = 5     # <100ms blips are discarded
 START_FRAMES = 3          # 3 consecutive loud frames to start utterance
@@ -46,7 +61,7 @@ def is_loud(samples, threshold: float = LOUD_RMS) -> bool:
 
 
 def adaptive_pause_seconds(voiced_seconds: float) -> float:
-    """Short utterances end after ~180ms of silence, longer ones after ~240ms."""
+    """Short utterances end after ~600ms of silence, longer ones after ~800ms."""
     if voiced_seconds <= SHORT_VOICED_MS / 1000.0:
         return SHORT_PAUSE_MS / 1000.0
     return LONG_PAUSE_MS / 1000.0
@@ -178,3 +193,37 @@ class AdaptiveEndpoint:
         if self._precommit_audio is None:
             return None
         return self._precommit_audio.astype(np.int16, copy=False)
+
+
+class VadEndpointTracker:
+    """Endpoint decision from Silero VAD speech on/off transitions (pure).
+
+    ``update(speaking, now, has_text)`` is called every audio chunk:
+    - speaking=True  → user is talking (saw_speech=True, clears ended state)
+    - speaking=False after saw_speech → VAD has already waited its internal
+      ``min_silence_duration``; mark the moment as speech-ended.
+    Returns True once speech has ended, text exists, and ``hold_s`` of extra
+    hold (default 0: trust VAD's own min_silence_duration) has passed.
+    """
+
+    def __init__(self, hold_s: float = 0.0):
+        self.hold_s = max(0.0, float(hold_s))
+        self.reset()
+
+    def reset(self) -> None:
+        self.saw_speech = False
+        self.ended = False
+        self.ended_at = 0.0
+
+    def update(self, speaking: bool, now: float, has_text: bool = True) -> bool:
+        if speaking:
+            self.saw_speech = True
+            self.ended = False
+            self.ended_at = 0.0
+            return False
+        if self.saw_speech and not self.ended:
+            self.ended = True
+            self.ended_at = float(now)
+        if self.ended and has_text and (float(now) - self.ended_at) >= self.hold_s:
+            return True
+        return False

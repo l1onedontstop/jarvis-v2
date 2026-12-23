@@ -1,27 +1,144 @@
 {
-  "version": 3,
-  "description": "QuickActions 规则 — 本地匹配，零延迟响应。与 V1 QuickActions.swift 对齐。",
+  "version": 5,
+  "description": "Tier 0 本地快捷指令（零模型、零延迟）：工具类指令 + 附和/反应类短句（静默或一句回应）。只有明确命中的整句才本地处理；其余交主脑。",
   "rules": [
-    {"pattern": "(几点|几号|日期|星期几|什么日子|现在几点|今天几号|今天星期几|what.*time|what.*date)", "action": "time_date", "priority": 100},
-    {"pattern": "(退下|退后|退下吧|出去|你先休息|去休息|离开一下|不打扰|bye|goodbye|先走了|没事了|先退了|先撤了|你去休息吧|待机)", "action": "standby", "priority": 100},
-    {"pattern": "音量.*(大|加|高|up)", "action": "volume_up", "priority": 90},
-    {"pattern": "音量.*(小|减|低|down)", "action": "volume_down", "priority": 90},
-    {"pattern": "(静音|mute)", "action": "volume_mute", "priority": 90},
-    {"pattern": "(锁屏|lock|屏幕锁|锁定屏幕)", "action": "lock_screen", "priority": 90},
-    {"pattern": "(休眠|睡眠|sleep)$", "action": "system_sleep", "priority": 90},
-    {"pattern": "(截屏|截图|screenshot)", "action": "screenshot", "priority": 85},
-    {"pattern": "打开\\s*(?!文件|文档)(.+)", "action": "open_app", "priority": 85},
-    {"pattern": "(搜索|查一下|帮我查|搜一下)\\s*(.+)", "action": "search_web", "priority": 85},
-    {"pattern": "给\\s*(.+)\\s*发微信说\\s*(.+)", "action": "send_wechat", "priority": 95},
-    {"pattern": "发微信给\\s*(.+)\\s*说\\s*(.+)", "action": "send_wechat", "priority": 95},
-    {"pattern": "今天(有什么|有什么)日程", "action": "today_schedule", "priority": 80},
-    {"pattern": "(提醒我|设提醒|添加提醒|记一下)\\s*(.+)", "action": "add_reminder", "priority": 80},
-    {"pattern": "(在吗|醒着吗|听得到吗|在不在)", "action": "presence_check", "priority": 60},
-    {"pattern": "^(你是谁|你的名字|介绍一下自己|自我介绍|你叫什么)$", "action": "self_intro", "priority": 60},
-    {"pattern": "^.*(放大|全屏|最大化).*(浏览器|窗口|safari|chrome).*$", "action": "browser_maximize", "priority": 80},
-    {"pattern": "^.*(缩小|恢复|还原|最小化).*(浏览器|窗口|safari|chrome).*$", "action": "browser_restore", "priority": 80},
-    {"pattern": "^(谢谢|辛苦了|多谢|thank|thanks|3Q|谢了)$", "action": "thanks", "priority": 70},
-    {"pattern": "^(你好|哈喽|hi|hello|嘿|早上好|下午好|晚上好|晚安|早|晚上好呀)$", "action": "greeting", "priority": 70},
-    {"pattern": "^(组队|编排|多agent|multi.?agent|派agent|派团队)\\s*(.*)", "action": "multi_agent", "priority": 75}
+    {
+      "intent": "time_date",
+      "action": "time_date",
+      "priority": 100,
+      "pattern": "^(?:请问)?(?:现在)?(?:是)?几点(?:了|钟)?[?？]?$|^(?:请问)?什么时间(?:了)?$|^现在(?:几点|时间)(?:了)?$|^what time is it[?]?$|^(?:请问)?今天(?:是)?(?:几号|几月几号|几月几日|星期几|周几|什么日子)[?？]?$|^(?:请问)?今天几号[?？]?$|^what(?:'s| is)? (?:the )?date(?: today)?[?]?$|^(?:请问)?现在几月几号[?？]?$"
+    },
+    {
+      "intent": "greeting",
+      "action": "greeting",
+      "priority": 70,
+      "pattern": "^(?:你好|您好|哈喽|嗨|嘿|早上好|早安|中午好|下午好|晚上好|晚安|hi|hello|hey|good (?:morning|afternoon|evening))(?:\\s*(?:贾维斯|jarvis))?[!！。,.，]?$"
+    },
+    {
+      "intent": "thanks",
+      "action": "thanks",
+      "priority": 70,
+      "pattern": "^(?:谢谢|谢谢你|多谢|辛苦了|谢了|感谢|thanks|thank you|thx)(?:\\s*(?:贾维斯|jarvis))?[!！。,.，]?$"
+    },
+    {
+      "intent": "presence_check",
+      "action": "presence_check",
+      "priority": 60,
+      "pattern": "^(?:在吗|在不在|你在吗|听得到吗|听得到我说话吗|能听见吗|能听到吗)[?？。!！]?$"
+    },
+    {
+      "intent": "self_intro",
+      "action": "self_intro",
+      "priority": 60,
+      "pattern": "^(?:你是谁|你叫什么|你叫什么名字|介绍一下自己|自我介绍|介绍下你自己)[?？]?$"
+    },
+    {
+      "intent": "volume_up",
+      "action": "volume_up",
+      "priority": 90,
+      "pattern": "^(?:把)?(?:音量|声音)(?:调大|调高|大一点|大点|放大|加一点|增大)(?:一点|点|一些|吧)?$|^(?:大点声|大声点|声音大点|大声一点|调大音量|音量调大|音量加大|音量加|音量增大|volume up)$"
+    },
+    {
+      "intent": "volume_down",
+      "action": "volume_down",
+      "priority": 90,
+      "pattern": "^(?:把)?(?:音量|声音)(?:调小|调低|小一点|小点|减小|降低)(?:一点|点|一些|吧)?$|^(?:小点声|小声点|声音小点|小声一点|调小音量|音量调小|音量减小|volume down)$"
+    },
+    {
+      "intent": "volume_mute",
+      "action": "volume_mute",
+      "priority": 90,
+      "pattern": "^(?:静音|静音吧|关闭声音|把声音关了|mute)$"
+    },
+    {
+      "intent": "lock_screen",
+      "action": "lock_screen",
+      "priority": 90,
+      "pattern": "^(?:锁屏|锁定屏幕|锁屏吧|锁一下屏|lock(?: the)?(?: screen| pc)?)$"
+    },
+    {
+      "intent": "screenshot",
+      "action": "screenshot",
+      "priority": 85,
+      "pattern": "^(?:截屏|截图|截个图|屏幕截图|截一张图|screenshot)$"
+    },
+    {
+      "intent": "open_app",
+      "action": "open_app",
+      "priority": 85,
+      "pattern": "^(?:请|帮我|麻烦)?\\s*(?:打开|启动|开启|运行)\\s*(?P<arg>[A-Za-z0-9一-龥_ .-]{1,24}?)(?:吧|一下)?$"
+    },
+    {
+      "intent": "search_web",
+      "action": "search_web",
+      "priority": 80,
+      "pattern": "^(?:请|帮我|麻烦)?\\s*(?:搜索一下|搜索|搜一下|搜一搜|搜个|百度一下|百度搜索|谷歌一下|google)\\s*(?P<arg>.{1,30})$"
+    },
+    {
+      "intent": "ack_receipt",
+      "action": "ack_receipt",
+      "priority": 50,
+      "pattern": "^(?:收到|明白|懂了|知道了|了解|got it|roger|copy|understood|noted)(?:了|啦|吧|呀|啊|呢|哈)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "ack_acceptance",
+      "action": "ack_acceptance",
+      "priority": 45,
+      "pattern": "^(?:好的?|好哒|好嘞|可以|行|妥|没问题|ok|okay|yes|yeah|sure|alright)(?:了|啦|吧|呀|啊|呢|哈)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "ack_confirmation",
+      "action": "ack_confirmation",
+      "priority": 45,
+      "pattern": "^(?:对|是的|没错|正确|就是|确实如此|exactly|correct)(?:了|啦|吧|呀|啊|呢|哈)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "ack_finalize",
+      "action": "ack_finalize",
+      "priority": 45,
+      "pattern": "^(?:就这样吧?|这样就行|可以了|就这个|定了|先这样)(?:了|啦|吧|呀|啊|呢|哈)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "decline_offer",
+      "action": "decline_offer",
+      "priority": 45,
+      "pattern": "^(?:不用了?|不需要|不用管|先不用|暂时不用|no|nope|nah|not now)(?:了|啦|吧|呀|啊|呢)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "cancel_current",
+      "action": "cancel_current",
+      "priority": 45,
+      "pattern": "^(?:算了|算了吧|没事了?|先算了|别了|never mind|forget it)(?:了|啦|吧|呀|啊|呢)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "apology",
+      "action": "apology",
+      "priority": 45,
+      "pattern": "^(?:不好意思|抱歉|对不起|我的错|sorry|my bad)(?:了|啦|呀|啊|哈)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "laughter",
+      "action": "laughter",
+      "priority": 40,
+      "pattern": "^(?:哈哈+|嘿嘿+|呵呵+|笑死|lol|haha+)[!.。！,， ]*$"
+    },
+    {
+      "intent": "positive_reaction",
+      "action": "positive_reaction",
+      "priority": 40,
+      "pattern": "^(?:有点意思|还行|不错|挺好|可以可以|牛|厉害|漂亮|完美|稳|nice|cool|great|perfect)(?:了|啦|吧|呀|啊|呢|哈)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "understanding_reaction",
+      "action": "understanding_reaction",
+      "priority": 40,
+      "pattern": "^(?:确实|也是|行吧|好吧|那行|那好|原来如此|怪不得|难怪)(?:了|啦|吧|呀|啊|呢|哈)?[!.。！,， ]*$"
+    },
+    {
+      "intent": "surprise_reaction",
+      "action": "surprise_reaction",
+      "priority": 40,
+      "pattern": "^(?:好家伙|离谱|啊这|我去|嚯|wow|whoa)[!.。！,， ]*$"
+    }
   ]
 }

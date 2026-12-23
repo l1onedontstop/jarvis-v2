@@ -31,6 +31,23 @@ _HERMES_HOME = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
 _OPENCLAW_HOME = os.path.expanduser("~/.openclaw")
 
 
+def _query_tokens(query: str) -> list[str]:
+    """Tokenize a Chinese/English query for memory search.
+
+    中文没有空格，整句会变成一个 token 而永远匹配不上；这里补充 2/3 字滑窗，
+    英文/数字保留整词。按长度降序，调用方取前几个最长的做检索。
+    """
+    low = (query or "").lower()
+    toks: set[str] = set(re.findall(r"[a-z0-9_]{2,}", low))
+    for run in re.findall(r"[\u4e00-\u9fff]+", low):
+        if len(run) <= 6:
+            toks.add(run)
+        for n in (2, 3):
+            for i in range(len(run) - n + 1):
+                toks.add(run[i:i + n])
+    return sorted(toks, key=len, reverse=True)
+
+
 def _norm(agent_id: str) -> str:
     return (agent_id or "").strip().replace("-", "_")
 
@@ -264,21 +281,32 @@ class OpenClawHistoryReader(IHistoryReader):
 
 # ── Claude Code ───────────────────────────────────────────────────────
 
-_CLAUDE_HOME = os.path.expanduser("~/.claude")
-_GLOBAL_MEMORY_DIR = os.path.join(_CLAUDE_HOME, "projects", "-Users-luzhiyang----", "memory")
+_CLAUDE_HOME_FALLBACK = os.path.expanduser("~/.claude")
 _OBSIDIAN_VAULT = os.path.expanduser("~/Documents/Obsidian Vault")
 
 
+def _claude_home() -> str:
+    """Claude Code 配置目录：尊重 CLAUDE_CONFIG_DIR（本机为 D:\\ClaudeCode\\data）。"""
+    return os.environ.get("CLAUDE_CONFIG_DIR") or _CLAUDE_HOME_FALLBACK
+
+
 def _claude_project_hash(cwd: str) -> str:
-    """将项目路径转为 Claude Code 的 project hash 格式。"""
-    return (cwd or "").rstrip("/").replace("/", "-")
+    """将项目路径转为 Claude Code 的 project 目录名。
+
+    Windows 实测：D:\\Jarvis\\jarvis-v2 → D--Jarvis-jarvis-v2；
+    C:\\Users\\L1one → C--Users-L1one；mac/Linux /Users/foo/bar → -Users-foo-bar。
+    """
+    cwd = (cwd or "").strip().rstrip("/\\")
+    if not cwd:
+        return ""
+    return re.sub(r"[^A-Za-z0-9_-]", "-", cwd)
 
 
 class ClaudeCodeHistoryReader(IHistoryReader):
     """Claude Code 引擎的 session/memory 只读接口。
 
-    从 ~/.claude/projects/<hash>/*.jsonl 读取 session 历史，
-    从 ~/.claude/projects/-Users-luzhiyang----/memory/ 读取长期记忆。
+    从 <CLAUDE_CONFIG_DIR>/projects/<hash>/*.jsonl 读取 session 历史，
+    从 projects/*/memory/ 读取长期记忆，并从 Obsidian Vault 检索笔记。
     """
 
     def __init__(self, agent_id: str, project_dir: str = ""):
@@ -288,11 +316,12 @@ class ClaudeCodeHistoryReader(IHistoryReader):
             os.path.expanduser("~/jarvis-v2"),
         )
         self._project_hash = _claude_project_hash(cwd)
+        self._claude_home = _claude_home()
         self.sessions_dir = os.path.join(
-            _CLAUDE_HOME, "projects", self._project_hash
+            self._claude_home, "projects", self._project_hash
         )
         # 全局 CLAUDE.md 作为用户画像源
-        self.user_md = os.path.join(_CLAUDE_HOME, "CLAUDE.md")
+        self.user_md = os.path.join(self._claude_home, "CLAUDE.md")
 
     def is_available(self) -> bool:
         return os.path.isdir(self.sessions_dir)
@@ -360,151 +389,127 @@ class ClaudeCodeHistoryReader(IHistoryReader):
         return (turns + shared)[-limit:] if shared else turns[-limit:]
 
     def search_memory(self, query: str, limit: int = 5) -> list[str]:
-        """搜索长期记忆：优先 Obsidian Vault，再全局 memory 目录。
-
-        Obsidian Vault (~/Documents/Obsidian Vault/) 是用户的主力知识库，
-        Agent 写入的记忆和用户手工笔记都在这里。
-        """
-        results: list[str] = []
-
-        # 1) Obsidian Vault：最高优先级
-        if os.path.isdir(_OBSIDIAN_VAULT):
-            try:
-                query_lower = (query or "").lower()
-                for fname in sorted(os.listdir(_OBSIDIAN_VAULT)):
-                    fpath = os.path.join(_OBSIDIAN_VAULT, fname)
-                    if not fname.endswith(".md") or not os.path.isfile(fpath):
-                        continue
-                    name_score = 0
-                    fname_lower = fname.lower()
-                    for token in re.findall(r"[\w一-鿿]{2,}", query_lower):
-                        if token in fname_lower:
-                            name_score += 1
-                    try:
-                        with open(fpath, "r", encoding="utf-8") as f:
-                            body = f.read()[:800]
-                    except OSError:
-                        continue
-                    body_lower = body.lower()
-                    body_score = sum(
-                        1 for token in re.findall(r"[\w一-鿿]{2,}", query_lower)
-                        if token in body_lower
-                    )
-                    total_score = name_score * 3 + body_score
-                    if total_score > 0:
-                        # 取正文前几行
-                        lines = [l.strip() for l in body.split("\n")
-                                 if l.strip() and not l.startswith("#")]
-                        snippet = " ".join(lines[:3])[:300]
-                        results.append((total_score, fname, snippet))
-                results.sort(key=lambda x: x[0], reverse=True)
-                results = [f"[Obsidian] {r[2]}" for r in results[:limit]]
-            except OSError:
-                pass
-
-        if len(results) >= limit:
-            return results[:limit]
-
-        # 2) 全局 memory 目录：补充搜索
-        if os.path.isdir(_GLOBAL_MEMORY_DIR):
-            try:
-                query_lower = (query or "").lower()
-                for fname in sorted(os.listdir(_GLOBAL_MEMORY_DIR)):
-                    if fname == "MEMORY.md":
-                        continue
-                    fpath = os.path.join(_GLOBAL_MEMORY_DIR, fname)
-                    if not fname.endswith(".md"):
-                        continue
-                    name_score = 0
-                    fname_lower = fname.lower()
-                    for token in re.findall(r"[\w一-鿿]{2,}", query_lower):
-                        if token in fname_lower:
-                            name_score += 1
-                    try:
-                        with open(fpath, "r", encoding="utf-8") as f:
-                            body = f.read()[:600]
-                    except OSError:
-                        continue
-                    body_lower = body.lower()
-                    body_score = sum(
-                        1 for token in re.findall(r"[\w一-鿿]{2,}", query_lower)
-                        if token in body_lower
-                    )
-                    total_score = name_score * 3 + body_score
-                    if total_score > 0:
-                        # 跳过 YAML frontmatter (--- 块)
-                        in_frontmatter = False
-                        content_lines = []
-                        for line in body.split("\n"):
-                            stripped = line.strip()
-                            if stripped == "---":
-                                in_frontmatter = not in_frontmatter
-                                continue
-                            if in_frontmatter:
-                                continue
-                            if stripped and not stripped.startswith("name:"):
-                                content_lines.append(stripped)
-                        snippet = " ".join(content_lines[:3])[:300]
-                        results.append((total_score, fname, snippet))
-                results.sort(key=lambda x: x[0], reverse=True)
-                results = [f"[{r[1]}] {r[2]}" for r in results[:limit]]
-            except OSError:
-                pass
-
-        if len(results) >= limit:
-            return results[:limit]
-
-        # 2) 历史 session JSONL 兜底：关键词 grep
-        if not os.path.isdir(self.sessions_dir):
-            return results
-        tokens = sorted(
-            re.findall(r"[\w一-鿿]{2,}", query or ""), key=len, reverse=True
-        )[:3]
+        """搜索长期记忆：Obsidian 笔记库（递归）→ Claude memory 目录 → 历史 session 关键词。"""
+        tokens = _query_tokens(query)
         if not tokens:
-            return results
+            return []
+        out: list[str] = []
+
+        def _score(text: str, name: str) -> int:
+            nl, tl = (name or "").lower(), (text or "").lower()
+            return 3 * sum(1 for t in tokens if t in nl) + sum(1 for t in tokens if t in tl)
+
+        # 1) Obsidian Vault（递归，限深度 4 / 最多 600 篇）
+        if os.path.isdir(_OBSIDIAN_VAULT):
+            scored: list[tuple[int, str]] = []
+            scanned = 0
+            try:
+                for root, dirs, files in os.walk(_OBSIDIAN_VAULT):
+                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                    if os.path.relpath(root, _OBSIDIAN_VAULT).count(os.sep) >= 4:
+                        dirs[:] = []
+                    for fname in sorted(files):
+                        if not fname.endswith(".md"):
+                            continue
+                        scanned += 1
+                        if scanned > 600:
+                            break
+                        try:
+                            with open(os.path.join(root, fname), "r", encoding="utf-8") as f:
+                                body = f.read()[:1500]
+                        except OSError:
+                            continue
+                        score = _score(body, fname)
+                        if score > 0:
+                            lines = [l.strip() for l in body.split("\n")
+                                     if l.strip() and not l.startswith("#") and l.strip() != "---"]
+                            scored.append((score, " ".join(lines[:3])[:300]))
+                    if scanned > 600:
+                        break
+            except OSError:
+                pass
+            scored.sort(key=lambda x: -x[0])
+            out.extend(f"[Obsidian] {snip}" for _, snip in scored[:limit])
+        if len(out) >= limit:
+            return out[:limit]
+
+        # 2) Claude memory 目录（projects/*/memory）
+        mem_dirs: list[str] = []
+        try:
+            base = os.path.join(self._claude_home, "projects")
+            if os.path.isdir(base):
+                for name in sorted(os.listdir(base)):
+                    mdir = os.path.join(base, name, "memory")
+                    if os.path.isdir(mdir):
+                        mem_dirs.append(mdir)
+        except OSError:
+            pass
+        legacy = os.path.expanduser("~/.claude/projects/-Users-luzhiyang----/memory")
+        if os.path.isdir(legacy) and legacy not in mem_dirs:
+            mem_dirs.append(legacy)
+        for mdir in mem_dirs:
+            try:
+                for fname in sorted(os.listdir(mdir)):
+                    if fname == "MEMORY.md" or not fname.endswith(".md"):
+                        continue
+                    try:
+                        with open(os.path.join(mdir, fname), "r", encoding="utf-8") as f:
+                            body = f.read()[:900]
+                    except OSError:
+                        continue
+                    if _score(body, fname) > 0:
+                        content_lines, in_fm = [], False
+                        for line in body.split("\n"):
+                            st = line.strip()
+                            if st == "---":
+                                in_fm = not in_fm
+                                continue
+                            if in_fm or not st or st.startswith("name:"):
+                                continue
+                            content_lines.append(st)
+                        out.append(f"[{fname}] {' '.join(content_lines[:3])[:300]}")
+                        if len(out) >= limit:
+                            return out[:limit]
+            except OSError:
+                continue
+        if len(out) >= limit:
+            return out[:limit]
+
+        # 3) 历史 session JSONL 兜底（最近 30 个会话关键词检索）
+        if not os.path.isdir(self.sessions_dir):
+            return out
         try:
             session_files = sorted(
-                [
-                    os.path.join(self.sessions_dir, f)
-                    for f in os.listdir(self.sessions_dir)
-                    if f.endswith(".jsonl")
-                ],
-                key=os.path.getmtime,
-                reverse=True,
-            )
+                [os.path.join(self.sessions_dir, f) for f in os.listdir(self.sessions_dir)
+                 if f.endswith(".jsonl")],
+                key=os.path.getmtime, reverse=True,
+            )[:30]
             for sf in session_files:
-                if len(results) >= limit:
+                if len(out) >= limit:
                     break
                 try:
                     with open(sf, "r", encoding="utf-8") as f:
                         content = f.read()
                 except OSError:
                     continue
-                for token in tokens:
-                    if token.lower() in content.lower():
-                        # 提取相关行
-                        for line in content.split("\n"):
-                            if token.lower() in line.lower():
-                                try:
-                                    obj = json.loads(line)
-                                    msg = obj.get("message") or {}
-                                    text = self._extract_text(
-                                        msg.get("content")
-                                    )
-                                    if text and text[:200] not in {
-                                        r.split("] ", 1)[-1][:200]
-                                        for r in results
-                                    }:
-                                        results.append(
-                                            f"[session] {text[:300]}"
-                                        )
-                                        break
-                                except (ValueError, json.JSONDecodeError):
-                                    pass
+                if not any(t in content.lower() for t in tokens[:4]):
+                    continue
+                for line in content.split("\n"):
+                    if len(out) >= limit:
                         break
+                    try:
+                        obj = json.loads(line)
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    msg = obj.get("message") or {}
+                    text = self._extract_text(msg.get("content"))
+                    if not text or "voice-assistant-wake-up" in text:
+                        continue
+                    if any(t in text.lower() for t in tokens[:4]):
+                        out.append(f"[session] {text[:300]}")
         except OSError:
             pass
-        return results[:limit]
+        return out[:limit]
 
     def user_profile(self, limit_chars: int = 600) -> str:
         """从 ~/.claude/CLAUDE.md 读取用户画像。"""
