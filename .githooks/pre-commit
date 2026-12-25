@@ -1,0 +1,19 @@
+#!/bin/sh
+# 防止 Windows 侧提交把 shell 脚本的可执行位冲成 100644。
+# 做法：扫描暂存区里所有 .sh / .command，发现 100644 就自动改回 100755。
+# 启用：git config core.hooksPath .githooks
+
+fixed=0
+for f in $(git ls-files -- '*.sh' '*.command'); do
+  mode=$(git ls-files -s -- "$f" | awk '{print $1}')
+  if [ "$mode" = "100644" ]; then
+    git update-index --chmod=+x -- "$f"
+    echo "pre-commit: 已恢复可执行位 $f (100644 -> 100755)" >&2
+    fixed=1
+  fi
+done
+
+if [ "$fixed" = "1" ]; then
+  echo "pre-commit: 顺便提醒——Windows 上 git 默认不记 filemode，下次改这些脚本前先确认一下。" >&2
+fi
+exit 0
