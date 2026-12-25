@@ -51,6 +51,9 @@ class WindowsVoiceAssistantService implements VoiceAssistantServiceBase {
     _startCompleter = Completer<void>();
 
     await _killProcessesOnPorts();
+    // 端口清理可能刚结束旧的 HUD 进程，先确保它彻底退出再重新拉起
+    await _killJarvisOverlay();
+    await Future.delayed(const Duration(milliseconds: 300));
 
     if (!_shouldKeepRunning || _forceStop) {
       _isStarting = false;
@@ -59,6 +62,7 @@ class WindowsVoiceAssistantService implements VoiceAssistantServiceBase {
       return;
     }
 
+    await _launchJarvisOverlay();
     _addLog('正在启动语音助手...');
 
     try {
@@ -215,8 +219,38 @@ class WindowsVoiceAssistantService implements VoiceAssistantServiceBase {
 
   Future<void> _killJarvisOverlay() async {
     try {
+      final pidFile = File('$expandedPath\\run\\hud.pid');
+      if (await pidFile.exists()) {
+        final pid = int.tryParse((await pidFile.readAsString()).trim());
+        if (pid != null && pid > 0) {
+          await Process.run('taskkill', ['/F', '/PID', '$pid']);
+        }
+        try {
+          await pidFile.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+    try {
       await Process.run('taskkill', ['/F', '/IM', 'assistant_overlay.exe']);
     } catch (_) {}
+  }
+
+  Future<void> _launchJarvisOverlay() async {
+    try {
+      final script = '$expandedPath\\scripts\\start-hud.ps1';
+      if (!await File(script).exists()) {
+        _addLog('未找到 HUD 启动脚本: $script');
+        return;
+      }
+      await Process.run(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script],
+        workingDirectory: expandedPath,
+      );
+      _addLog('已启动 HUD 特效层');
+    } catch (e) {
+      _addLog('启动 HUD 特效层失败: $e');
+    }
   }
 
   void _addLog(String message) {

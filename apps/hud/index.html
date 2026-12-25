@@ -1,0 +1,376 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  canvas { display: block; position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; background: transparent; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  let W = 2560, H = 1440;
+  let jarvisFrames = [];
+  let ironmanFrames = [];
+  let fade = 0, targetAlpha = 0;
+  let needsClear = true;
+  let aiHist = [], aiCur = "", userHist = [], userCur = "";
+  let stats = { memPct: 0, memUsedGB: 0, memTotalGB: 0, cpuPct: 0 };
+  const CYAN = "#66f6ff", CYAN_RGB = "102,246,255", LIGHT = "#8cf6ff";
+
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  async function loadFrames(paths, size) {
+    const out = new Array(paths.length).fill(null);
+    let next = 0;
+    async function worker() {
+      while (true) {
+        const i = next++;
+        if (i >= paths.length) return;
+        try {
+          const u8 = await window.hud.readAsset(paths[i]);
+          if (!u8) continue;
+          const blob = new Blob([u8], { type: "image/png" });
+          const bmp = await createImageBitmap(blob, {
+            resizeWidth: size,
+            resizeHeight: size,
+            resizeQuality: "high",
+          });
+          out[i] = bmp;
+        } catch (e) {}
+      }
+    }
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    return out.filter(Boolean);
+  }
+
+  async function init() {
+    const cfg = await window.hud.config();
+    W = cfg.width; H = cfg.height;
+    canvas.width = W; canvas.height = H;
+    canvas.style.width = W + "px"; canvas.style.height = H + "px";
+    window.hud.onCommand(handleCommand);
+    // start loading frames progressively (do not block HUD rings/status)
+    loadFrames(cfg.jarvis, 512).then((f) => { jarvisFrames = f; });
+    loadFrames(cfg.ironman, 340).then((f) => { ironmanFrames = f; });
+    refreshStats();
+    setInterval(refreshStats, 2000);
+    requestAnimationFrame(loop);
+  }
+
+  async function refreshStats() {
+    try { stats = await window.hud.stats(); } catch (e) {}
+  }
+
+  function handleCommand(cmd) {
+    if (!cmd) return;
+    if (cmd === "wake") {
+      targetAlpha = 1;
+      if (fade < 0.01) fade = 0.01;
+      needsClear = true;
+      return;
+    }
+    if (cmd === "hide" || cmd === "standby") {
+      targetAlpha = 0;
+      return;
+    }
+    if (cmd.startsWith("agent:")) return; // only jarvis HUD
+    if (cmd.startsWith("user:")) {
+      const t = cmd.slice(5).trim();
+      if (!t) return;
+      if (userCur && t.startsWith(userCur)) userCur = t;
+      else {
+        if (userCur) userHist.push(userCur);
+        userCur = t;
+        if (userHist.length > 6) userHist.shift();
+      }
+      return;
+    }
+    if (cmd.startsWith("ai:")) {
+      const t = cmd.slice(3).trim();
+      if (!t) return;
+      if (aiCur && t.startsWith(aiCur)) aiCur = t;
+      else {
+        if (aiCur) aiHist.push(aiCur);
+        aiCur = t;
+        if (aiHist.length > 6) aiHist.shift();
+      }
+      return;
+    }
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawHudRing(cx, cy, t) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.lineCap = "round";
+    // outer dashed ring
+    ctx.save();
+    ctx.rotate(t * 0.00025);
+    ctx.strokeStyle = CYAN;
+    ctx.shadowColor = CYAN;
+    ctx.shadowBlur = 16;
+    ctx.lineWidth = 5;
+    for (let i = 0; i < 12; i++) {
+      const a0 = (i / 12) * Math.PI * 2;
+      const a1 = a0 + (Math.PI * 2) / 12 * 0.62;
+      ctx.beginPath();
+      ctx.arc(0, 0, 128, a0, a1);
+      ctx.stroke();
+    }
+    ctx.restore();
+    // second segmented ring (reverse)
+    ctx.save();
+    ctx.rotate(-t * 0.00045);
+    ctx.strokeStyle = "rgba(102,246,255,0.9)";
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 5; i++) {
+      const a0 = (i / 5) * Math.PI * 2;
+      const a1 = a0 + (Math.PI * 2) / 5 * 0.72;
+      ctx.beginPath();
+      ctx.arc(0, 0, 100, a0, a1);
+      ctx.stroke();
+    }
+    ctx.restore();
+    // tick ring
+    ctx.save();
+    ctx.rotate(t * 0.00018);
+    ctx.strokeStyle = "rgba(140,246,255,0.75)";
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 48; i++) {
+      const a = (i / 48) * Math.PI * 2;
+      const r0 = i % 4 === 0 ? 78 : 84;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
+      ctx.lineTo(Math.cos(a) * 92, Math.sin(a) * 92);
+      ctx.stroke();
+    }
+    ctx.restore();
+    // inner pulsing ring
+    const pulse = 0.5 + 0.5 * Math.sin(t * 0.0032);
+    ctx.strokeStyle = `rgba(102,246,255,${0.45 + pulse * 0.45})`;
+    ctx.lineWidth = 2.5;
+    ctx.shadowBlur = 10 + pulse * 10;
+    ctx.beginPath();
+    ctx.arc(0, 0, 62 + pulse * 3, 0, Math.PI * 2);
+    ctx.stroke();
+    // center text
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = LIGHT;
+    ctx.font = "700 21px Consolas, 'Segoe UI', monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("JARVIS", 0, 0);
+    ctx.restore();
+  }
+
+  function metricRow(x, y, w, label, valueText, pct, color) {
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(140,246,255,0.92)";
+    ctx.font = "600 15px Consolas, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(label, x, y);
+    ctx.textAlign = "right";
+    ctx.fillText(valueText, x + w, y);
+    const by = y + 10;
+    ctx.fillStyle = "rgba(102,246,255,0.16)";
+    ctx.fillRect(x, by, w, 7);
+    ctx.fillStyle = color;
+    ctx.fillRect(x, by, w * clamp(pct, 0, 1), 7);
+    // subtle grid ticks
+    ctx.fillStyle = "rgba(102,246,255,0.18)";
+    for (let g = 1; g < 3; g++) ctx.fillRect(x + (w * g) / 3, by, 1, 7);
+  }
+
+  function drawStatusPanel(t) {
+    const px = 80, pw = Math.round(W / 6), ph = Math.round(H * 0.25);
+    const py = H - Math.round(H * 0.10) - ph;
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(5,17,25,0.80)";
+    ctx.strokeStyle = "rgba(102,246,255,0.55)";
+    ctx.lineWidth = 1.5;
+    roundRect(px, py, pw, ph, 14);
+    ctx.fill();
+    ctx.stroke();
+    // title
+    ctx.fillStyle = LIGHT;
+    ctx.font = "700 16px Consolas, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.shadowColor = CYAN;
+    ctx.shadowBlur = 8;
+    ctx.fillText("◈ SYSTEM STATUS", px + 20, py + 26);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(102,246,255,0.28)";
+    ctx.fillRect(px + 20, py + 44, pw - 40, 1);
+
+    const left = px + 54;
+    const rw = pw - 74;
+    let y = py + 80;
+    const pulse = 0.86 + 0.14 * Math.sin(t * 0.002);
+    metricRow(left, y, rw, "MEMORY", (stats.memUsedGB.toFixed(1) + " / " + Math.round(stats.memTotalGB) + " GB"), stats.memPct / 100, "rgba(102,246,255,0.95)");
+    y += 52;
+    metricRow(left, y, rw, "STORAGE", "0%", 0.0, "rgba(120,230,160,0.9)");
+    y += 52;
+    metricRow(left, y, rw, "CPU", Math.round(stats.cpuPct) + "%", stats.cpuPct / 100, `rgba(140,246,255,${pulse})`);
+    y += 52;
+    metricRow(left, y, rw, "BATTERY", "100%", 1.0, "rgba(240,205,120,0.9)");
+    y += 52;
+    metricRow(left, y, rw, "NETWORK", "↓ 0.0 KB/s  ↑ 0.0 KB/s", 0.02, "rgba(102,246,255,0.7)");
+
+    // little glowing dot left of each metric
+    for (let i = 0; i < 5; i++) {
+      const dy = py + 76 + i * 52;
+      ctx.beginPath();
+      ctx.fillStyle = "rgba(102,246,255,0.85)";
+      ctx.shadowColor = CYAN;
+      ctx.shadowBlur = 10;
+      ctx.arc(px + 30, dy - 5, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+
+  function wrapLines(text, maxWidth, maxLines) {
+    const lines = [];
+    for (const para of String(text).split(/\n/)) {
+      let line = "";
+      for (const ch of para) {
+        if (ctx.measureText(line + ch).width > maxWidth) {
+          lines.push(line);
+          line = ch;
+        } else line += ch;
+      }
+      lines.push(line);
+    }
+    if (lines.length > maxLines) return lines.slice(lines.length - maxLines);
+    return lines;
+  }
+
+  function drawTerminal(x, y, w, h, title, lines, accent) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(5,17,25,0.72)";
+    ctx.strokeStyle = "rgba(102,246,255,0.42)";
+    ctx.lineWidth = 1.5;
+    roundRect(x, y, w, h, 14);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = accent || LIGHT;
+    ctx.font = "700 15px Consolas, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText("◈ " + title, x + 20, y + 24);
+    ctx.fillStyle = "rgba(102,246,255,0.24)";
+    ctx.fillRect(x + 20, y + 40, w - 40, 1);
+    ctx.font = "18px Consolas, 'Microsoft YaHei', monospace";
+    ctx.fillStyle = "rgba(200,250,255,0.95)";
+    ctx.textBaseline = "top";
+    let ty = y + 54;
+    for (const line of lines) {
+      if (ty > y + h - 24) break;
+      ctx.fillText(line, x + 20, ty);
+      ty += 26;
+    }
+    ctx.restore();
+  }
+
+  function drawTerminals() {
+    ctx.save();
+    ctx.font = "18px Consolas, 'Microsoft YaHei', monospace";
+    const aiText = aiCur || (aiHist.length ? aiHist[aiHist.length - 1] : "");
+    if (aiText) {
+      const all = aiHist.concat([aiCur]);
+      ctx.font = "18px Consolas, 'Microsoft YaHei', monospace";
+      const lines = wrapLines(all.join("\n"), 700, 10);
+      drawTerminal(80, Math.round(H * 0.10), 760, 360, "J.A.R.V.I.S.", lines);
+    }
+    const userText = userCur || (userHist.length ? userHist[userHist.length - 1] : "");
+    if (userText) {
+      const all = userHist.concat([userCur]);
+      ctx.font = "18px Consolas, 'Microsoft YaHei', monospace";
+      const lines = wrapLines(all.join("\n"), 580, 8);
+      const w = 640, h = 280;
+      drawTerminal(W - 80 - w, H - Math.round(H * 0.10) - h, w, h, "MESSAGE FEED", lines, "#e8f6ff");
+    }
+    ctx.restore();
+  }
+
+  function drawIronman(t) {
+    if (!ironmanFrames.length) return;
+    const size = 330;
+    const pw = Math.round(W / 6);
+    const panelBottom = H - Math.round(H * 0.10);
+    const x = 80 + pw + 26;
+    const y = panelBottom - size;
+    const idx = Math.floor((t / 1000) * 30) % ironmanFrames.length;
+    ctx.save();
+    ctx.shadowColor = "rgba(102,246,255,0.65)";
+    ctx.shadowBlur = 22;
+    ctx.drawImage(ironmanFrames[idx], x, y, size, size);
+    ctx.restore();
+  }
+
+  function drawParticles(t) {
+    if (!jarvisFrames.length) return;
+    const size = 520;
+    const cx = W / 2, cy = H / 2;
+    const idx = Math.floor((t / 1000) * 30) % jarvisFrames.length;
+    ctx.save();
+    ctx.shadowColor = "rgba(102,246,255,0.55)";
+    ctx.shadowBlur = 24;
+    ctx.drawImage(jarvisFrames[idx], cx - size / 2, cy - size / 2, size, size);
+    ctx.restore();
+  }
+
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(100, now - last);
+    last = now;
+    // ease alpha
+    if (fade < targetAlpha) fade = Math.min(targetAlpha, fade + dt / 280);
+    else if (fade > targetAlpha) fade = Math.max(targetAlpha, fade - dt / 320);
+
+    if (fade <= 0.005 && targetAlpha === 0) {
+      if (needsClear) {
+        ctx.clearRect(0, 0, W, H);
+        needsClear = false;
+      }
+      requestAnimationFrame(loop);
+      return;
+    }
+    needsClear = true;
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.save();
+    ctx.globalAlpha = fade;
+    drawParticles(now);
+    drawHudRing(W - 235, 245, now);
+    drawStatusPanel(now);
+    drawIronman(now);
+    drawTerminals();
+    ctx.restore();
+    requestAnimationFrame(loop);
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

@@ -857,6 +857,63 @@ class VoiceAssistant:
         self._last_diag_log = 0.0  # 监听循环诊断日志节流时间戳（文件级，不进控制中心）
         self._last_interrupt_time = 0  # 记录上次打断时间，用于防止误触发
         self._last_wake_time = 0  # 记录上次唤醒时间，唤醒后保护期内跳过退出检测
+        # ── 借鉴灵驭思路的本地增强（独立实现，见 OPTIMIZATION_PLAN.md）──
+        try:
+            from safety_guard import RiskGuard
+            self._risk_guard = RiskGuard(
+                mode=os.environ.get("JARVIS_RISK_CONFIRM_MODE", "matters").strip().lower() or "matters"
+            )
+        except Exception:
+            self._risk_guard = None
+        # 单步动作记忆 / 多步序列记忆（懒加载）
+        self._action_frames = None
+        self._action_cache = None
+        self._sequence_cache = None
+        self._action_memory_enabled = _env_bool("JARVIS_ACTION_MEMORY_ENABLED", True)
+        # Tier 0 本地快捷指令（几点/音量/截屏/打开应用/问候… 零模型秒回）
+        self._quick_actions_enabled = _env_bool("JARVIS_QUICK_ACTIONS_ENABLED", True)
+        # Tier 1 轻对话快模型（可选；配置 JARVIS_FAST_CHAT_API_KEY 后启用）
+        self._fast_chat = None
+        try:
+            from fast_chat import FastChat
+            _fc = FastChat()
+            if _fc.is_available():
+                self._fast_chat = _fc
+                print(f"[分流] Tier1 快对话模型已启用: {_fc.model}")
+        except Exception as _fc_err:  # noqa: BLE001
+            print(f"[分流] Tier1 快对话模型初始化失败（忽略）: {_fc_err}")
+        # 执行中指令排队 + 紧急口令抢占
+        try:
+            from command_queue import TurnQueue
+            self._cmd_queue = TurnQueue(maxlen=10)
+        except Exception:
+            self._cmd_queue = None
+        self._cmd_queue_enabled = _env_bool("JARVIS_COMMAND_QUEUE_ENABLED", True)
+        # 2026-12-23 实测：能量门自适应判停在真实麦克风上失准（话音低于 RMS 门限
+        # 被当成静音，说话中途 0.6s 就判停截句），默认关闭，改由 sherpa 模型级
+        # 端点检测（末尾静音 ~1.4s）负责判停；需要极速短指令时可用
+        # VOICE_ASSISTANT_ADAPTIVE_ENDPOINT=1 重新打开。
+        self._adaptive_endpoint_enabled = _env_bool("VOICE_ASSISTANT_ADAPTIVE_ENDPOINT", False)
+        self._asr_refine_mode = os.environ.get("VOICE_ASSISTANT_ASR_REFINE", "sense_voice").strip().lower()
+        # Silero VAD 快速判停（用户 2026-12-23 选定的方案 D）：用小人声模型判断
+        # “还在说话/说完了”，不再依赖固定音量门限，也不受麦克风小声影响。
+        self._vad_endpoint_enabled = _env_bool("JARVIS_VAD_ENDPOINT", True)
+        self._awake_vad = None
+        try:
+            from speech_endpoint import VadEndpointTracker
+            self._vad_tracker = VadEndpointTracker(
+                hold_s=_env_float("JARVIS_VAD_END_HOLD_S", 0.0)
+            )
+        except Exception:
+            self._vad_tracker = None
+        self._asr_refiner = None
+        self._speculative_refiner = None
+        self._utt_audio_chunks = []
+        self._utt_voiced_seconds = 0.0
+        self._utt_last_loud_time = 0.0
+        self._utt_audio_max_samples = int(self._asr_rate * 8)
+        self._precommit_text = ""
+        self._asr_refine_log = os.path.join(_PID_ROOT, "data", "asr_ab_log.jsonl")
         # KWS 已验证并激活，但“唤醒词+指令”这一整句话仍在同一 ASR 流中收尾。
         self._wake_prefixed_command_pending = False
         self._wake_command_prefix = ""
@@ -1059,6 +1116,7 @@ class VoiceAssistant:
 
     def _init_vad_config(self):
         """初始化 VAD 配置（用于待机时轻量级语音检测）"""
+        self._awake_vad_config = None
         vad_model = os.path.expanduser(self.args.vad_model)
         if not os.path.exists(vad_model):
             print("[VAD] VAD 模型不存在: {}，待机时将不使用 VAD 预检测".format(vad_model))
@@ -1100,6 +1158,26 @@ class VoiceAssistant:
             except Exception as e2:
                 print("[VAD] VAD 配置创建失败: {}".format(e2))
                 self.vad_config = None
+        # 清醒监听阶段的快速判停 VAD（threshold 0.5 标准档：0.1 在静音尾段会
+        # 一直误报有语音；min_silence_duration 默认 0.6s 作为句尾静音确认）。
+        if self.vad_config is not None:
+            try:
+                self._awake_vad_config = sherpa_onnx.VadModelConfig(
+                    silero_vad=sherpa_onnx.SileroVadModelConfig(
+                        model=vad_model,
+                        threshold=_env_float("JARVIS_VAD_THRESHOLD", 0.5),
+                        min_silence_duration=_env_float("JARVIS_VAD_MIN_SILENCE", 0.6),
+                        min_speech_duration=0.1,
+                        max_speech_duration=30,
+                        window_size=512,
+                    ),
+                    sample_rate=16000,
+                    num_threads=1,
+                    provider="cpu",
+                )
+            except Exception as e:
+                print("[VAD] 清醒端点 VAD 配置创建失败: {}".format(e))
+                self._awake_vad_config = None
 
     def _verify_speaker_on_wake(
         self, samples, sample_rate=16000, speaker_samples=None
@@ -1674,7 +1752,20 @@ class VoiceAssistant:
 
         if best is None:
             return None
-        return best[2], best[3], best[4]
+        assistant_id, wake_word, command = best[2], best[3], best[4]
+        # 2026-12-23 实测：流式 ASR 把唤醒词尾部漂移/回声当成指令（“贾维斯 打维斯”
+        # 的“打维斯”被直接发给大脑）。与唤醒词高度相似的短尾巴视为纯唤醒回声。
+        if command and self._looks_like_wake_echo(command):
+            command = ""
+        return assistant_id, wake_word, command
+
+    def _looks_like_wake_echo(self, text: str) -> bool:
+        """判断唤醒词后的短尾巴是否只是唤醒词的 ASR 漂移/回声。"""
+        try:
+            from asr_refine import looks_like_wake_echo
+            return looks_like_wake_echo(text, list(self.keyword_mapping.keys()))
+        except Exception:
+            return False
 
     def _is_complete_wake_phrase_tail(self, text: str) -> bool:
         """判断 ASR 尾部是否只是完整唤醒短语的一部分，而非真实指令。"""
@@ -1939,6 +2030,14 @@ class VoiceAssistant:
             modeling_unit="cjkchar+bpe",
             bpe_vocab=self.args.asr_tokens,
             provider=self.args.provider,
+            # 2026-12-23: sherpa 默认 enable_endpoint_detection=False，之前
+            # recognizer.is_endpoint() 永远为 False，判停只靠能量门（说话中途
+            # 静音阈值被误触发 → 句子被截断、听漏）。启用模型级端点检测：
+            # 末尾静音达到 rule2（默认 1.4s）才算一句说完。
+            enable_endpoint_detection=True,
+            rule1_min_trailing_silence=2.4,
+            rule2_min_trailing_silence=_env_float("JARVIS_ASR_ENDPOINT_SILENCE", 1.4),
+            rule3_min_utterance_length=30.0,
         )
 
     def _create_sense_voice_recognizer(self, language="auto"):
@@ -2294,6 +2393,22 @@ class VoiceAssistant:
                     return False
             return False
 
+        def _create_awake_vad_stream():
+            """清醒监听快速判停 VAD 流（方案 D）。"""
+            if not getattr(self, "_awake_vad_config", None):
+                self._awake_vad = None
+                return False
+            try:
+                self._awake_vad = sherpa_onnx.VoiceActivityDetector(
+                    config=self._awake_vad_config,
+                    buffer_size_in_seconds=30,
+                )
+                return True
+            except Exception as e:
+                print("[VAD] 清醒端点 VAD 创建失败: {}".format(e))
+                self._awake_vad = None
+                return False
+
         def _do_recognize(audio_samples):
             """使用 SenseVoice 离线识别器识别音频片段"""
             if not self._use_offline_asr or not self.offline_recognizer:
@@ -2324,11 +2439,20 @@ class VoiceAssistant:
                 print("[VAD] VAD 流已创建（待机预检测模式）")
             else:
                 print("[VAD] VAD 流创建失败，待机时将不使用预检测")
+        if self._vad_endpoint_enabled:
+            if _create_awake_vad_stream():
+                print("[VAD] 清醒端点 VAD 已启用（Silero 快速判停）")
+            else:
+                print("[VAD] 清醒端点 VAD 不可用，回退识别器端点")
 
         # 打断词流（方案 B）：与 self._interrupt_spotter 配对的本地流，spotter 异步
         # 变更时重建。仅在本音频线程内创建/解码，避免跨线程用同一个流。
         _interrupt_spotter_ref = None
         _interrupt_stream = None
+        # 执行中排队识别的独立流（仅在 TTS 未播放时使用，避免录入自身播报）
+        _busy_queue_stream = None
+        _busy_queue_text = ""
+        _busy_queue_text_time = 0.0
 
         while not self.stop_event.is_set():
             try:
@@ -2357,6 +2481,11 @@ class VoiceAssistant:
                     elif self.vad_config:
                         vad_stream = None
                         _create_vad_stream()
+                    if self._vad_endpoint_enabled:
+                        try:
+                            _create_awake_vad_stream()
+                        except Exception:
+                            pass
                     self._wake_audio_buffer.clear()
                     self._wake_speaker_audio_buffer.clear()
                     self._vad_buffer.clear()
@@ -2449,6 +2578,71 @@ class VoiceAssistant:
                                 _interrupt_stream = cur_spotter.create_stream()
                                 print("\n请说出指令...")
                                 break
+
+                    # ── 执行中指令排队 + 紧急口令抢占 ────────────────────
+                    if self._cmd_queue_enabled and self.is_awake:
+                        if is_tts_playing():
+                            # TTS 播报期不监听普通指令（防自身回声）；只保留打断词 barge-in
+                            _busy_queue_stream = None
+                            _busy_queue_text = ""
+                        else:
+                            try:
+                                if _busy_queue_stream is None:
+                                    _busy_queue_stream = self.recognizer.create_stream()
+                                    _busy_queue_text = ""
+                                    _busy_queue_text_time = time.time()
+                                _busy_queue_stream.accept_waveform(self._asr_rate, asr_samples)
+                                while self.recognizer.is_ready(_busy_queue_stream):
+                                    self.recognizer.decode_stream(_busy_queue_stream)
+                                _bq = self.recognizer.get_result(_busy_queue_stream)
+                                if _bq and _bq != _busy_queue_text:
+                                    _busy_queue_text = _bq
+                                    _busy_queue_text_time = time.time()
+                                _bq_end = self.recognizer.is_endpoint(_busy_queue_stream)
+                                if _bq and (_bq_end or (time.time() - _busy_queue_text_time) > 0.9):
+                                    _bq_text = _bq.strip()
+                                    _busy_queue_stream = None
+                                    _busy_queue_text = ""
+                                    if _bq_text:
+                                        from command_queue import is_urgent_command
+                                        if is_urgent_command(_bq_text):
+                                            print(f"\n[指令队列] 紧急口令抢占: {_bq_text!r}")
+                                            stop_tts()
+                                            self._interrupt_openclaw()
+                                            self.is_awake = True
+                                            self.continuous_mode = True
+                                            self.last_voice_time = time.time()
+                                            recognition_stream = self.recognizer.create_stream()
+                                            recognition_result = ""
+                                            threading.Thread(
+                                                target=self._on_recognized,
+                                                args=(_bq_text,), daemon=True,
+                                            ).start()
+                                        else:
+                                            # 2026-12-23 实测：执行中把背景闲聊/回声/幻觉
+                                            # （喂、嗯、不像…）全部排队，之后逐条执行导致
+                                            # “说话对不上”。改为默认只收明确喊了唤醒词
+                                            # 的后续指令（如“贾维斯，打开计算器”）。
+                                            _queue_cmd = ""
+                                            try:
+                                                from asr_refine import extract_wake_command
+                                                if _env_bool("JARVIS_BUSY_QUEUE_REQUIRE_WAKE", True):
+                                                    _queue_cmd = extract_wake_command(_bq_text)
+                                                else:
+                                                    from asr_refine import is_noise_transcript
+                                                    if not is_noise_transcript(_bq_text):
+                                                        _queue_cmd = _bq_text.strip()
+                                            except Exception:
+                                                _queue_cmd = ""
+                                            if _queue_cmd and self._cmd_queue is not None and self._cmd_queue.enqueue(_queue_cmd):
+                                                print(
+                                                    f"[指令队列] 任务执行中收到后续指令，已排队"
+                                                    f"({len(self._cmd_queue)}/10): {_queue_cmd!r}"
+                                                )
+                                                self.last_voice_time = time.time()
+                            except Exception as _qe:  # noqa: BLE001
+                                _busy_queue_stream = None
+                                _busy_queue_text = ""
 
                     self._clear_queue()
                     continue
@@ -2596,11 +2790,12 @@ class VoiceAssistant:
                         ):
                             standby_recognition_result = standby_result
                             standby_last_result_time = time.time()
-                            print(
-                                f"\r[待机 ASR] {standby_recognition_result}",
-                                end="",
-                                flush=True,
-                            )
+                            if self._should_log_standby_asr(standby_recognition_result):
+                                print(
+                                    f"\r[待机 ASR] {standby_recognition_result}",
+                                    end="",
+                                    flush=True,
+                                )
 
                         # KWS 与待机 ASR 并行：KWS 一命中就验证并激活，但绝不清空
                         # 音频队列或重建 ASR 流。后半句继续进入同一个识别 stream。
@@ -2716,12 +2911,12 @@ class VoiceAssistant:
                             bool(standby_recognition_result)
                             and time.time() - standby_last_result_time
                             > _env_float(
-                                "VOICE_ASSISTANT_STANDBY_SILENCE_SECONDS", 1.5
+                                "VOICE_ASSISTANT_STANDBY_SILENCE_SECONDS", 2.2
                             )
                         )
                         if standby_endpoint or standby_stable_timeout:
                             final_text = standby_recognition_result.strip()
-                            if final_text:
+                            if final_text and self._should_log_standby_asr(final_text):
                                 print(f"\n[待机 ASR] 完整话语: {final_text}")
                             wake_command = self._extract_standby_wake_command(final_text)
                             if wake_command is None and deferred_wake_result:
@@ -2990,6 +3185,25 @@ class VoiceAssistant:
                     if recognition_stream is None:
                         recognition_stream = self.recognizer.create_stream()
 
+                    # 方案 D：Silero VAD 判断“此刻是否在说话”（不看音量大小）
+                    _vad_speaking = False
+                    if self._vad_endpoint_enabled:
+                        try:
+                            _vad_speaking = self._feed_awake_vad(asr_samples)
+                        except Exception:
+                            _vad_speaking = False
+
+                    # 端点自适应 + SenseVoice 复核：追踪本句有效发声时长与音频
+                    if self._adaptive_endpoint_enabled or self._asr_refine_mode == "sense_voice":
+                        try:
+                            from speech_endpoint import is_loud as _is_loud_frame
+                            if _is_loud_frame(asr_samples):
+                                self._utt_voiced_seconds += len(asr_samples) / float(self._asr_rate)
+                                self._utt_last_loud_time = time.time()
+                            self._append_utt_audio(asr_samples)
+                        except Exception:
+                            pass
+
                     # 持续缓冲音频用于声纹渐进更新（16kHz，与模型匹配）
                     self._conv_audio_buffer.append(asr_samples.tolist())
                     conv_total = sum(len(b) for b in self._conv_audio_buffer)
@@ -3074,6 +3288,51 @@ class VoiceAssistant:
                         continue
 
                     _ep = self.recognizer.is_endpoint(recognition_stream)
+                    # 方案 D：Silero VAD 快速判停——模型已识别出文字，且人声模型
+                    # 从“在说话”转为“没声音了”（内部已含 min_silence 确认静音），
+                    # 就认为这句说完了。对麦克风音量不敏感。
+                    _vad_endpoint = False
+                    if self._vad_endpoint_enabled and self._vad_tracker is not None:
+                        try:
+                            _vad_endpoint = self._vad_tracker.update(
+                                _vad_speaking,
+                                time.time(),
+                                bool(recognition_result and recognition_result.strip()),
+                            )
+                            if _vad_endpoint and self._suppress_recognition_until_tts_done:
+                                _vad_endpoint = False
+                        except Exception:
+                            _vad_endpoint = False
+                    if _vad_endpoint and not _ep:
+                        print(f"[端点] VAD 判停: {recognition_result!r}")
+                    # 自适应早判停 + 抢跑预复核（短句 180ms / 长句 240ms）
+                    if (
+                        self._adaptive_endpoint_enabled
+                        and not _ep
+                        and recognition_result
+                        and not self._suppress_recognition_until_tts_done
+                    ):
+                        try:
+                            from speech_endpoint import adaptive_pause_seconds, looks_incomplete
+                            # 静音从“最后一帧大声”算起，而不是从最后一次文字变化
+                            # 算起（后者会在流式暂未出新词时把句子拦腰截断）。
+                            _loud_ts = getattr(self, "_utt_last_loud_time", 0.0) or self.last_voice_time
+                            _sil_now = max(0.0, time.time() - _loud_ts)
+                            _delay = adaptive_pause_seconds(self._utt_voiced_seconds)
+                            if _sil_now >= max(0.05, _delay - 0.06):
+                                self._maybe_start_precommit_refine(recognition_result.strip(), _sil_now)
+                            if (
+                                _sil_now >= _delay
+                                and not looks_incomplete(recognition_result)
+                                and self._utt_voiced_seconds > 0.02
+                            ):
+                                _ep = True
+                                print(
+                                    f"[端点] 自适应判停: {recognition_result!r} "
+                                    f"voiced={self._utt_voiced_seconds:.2f}s silence={_sil_now:.2f}s"
+                                )
+                        except Exception:
+                            pass
                     # 文件级诊断（节流 2s，仅落盘、不进控制中心）：专抓"说完话后
                     # 一直卡在 listening"的现行——记录决定断句的全部变量，下次卡住
                     # 看 jarvis_diag_*.log 即可判明是哪个条件没满足。
@@ -3087,7 +3346,7 @@ class VoiceAssistant:
                             self.continuous_mode,
                         )
 
-                    if _ep or (
+                    if _ep or _vad_endpoint or (
                         recognition_result
                         and silence_duration > _env_float("VOICE_ASSISTANT_SILENCE_DURATION_SECONDS", 1.0)
                     ):
@@ -3103,8 +3362,15 @@ class VoiceAssistant:
                                 )
                                 recognition_result = ""
                                 recognition_stream = self.recognizer.create_stream()
+                                self._reset_utt_state()
                                 start_audio_stream()
                                 continue
+
+                            # 二遍识别复核（SenseVoice 更高准确率；失败自动回退流式结果）
+                            if recognition_result and self._asr_refine_mode == "sense_voice":
+                                recognition_result = self._refine_transcript(recognition_result.strip())
+                            else:
+                                self._reset_utt_state()
 
                             print("\n识别结果:", recognition_result)
 
@@ -3112,6 +3378,25 @@ class VoiceAssistant:
                             self._clear_queue()
 
                             _recog = recognition_result.strip()
+                            if _recog and not self._wake_prefixed_command_pending:
+                                try:
+                                    from asr_refine import is_noise_transcript
+                                    if is_noise_transcript(_recog):
+                                        print(f"[降噪] 忽略无效/幻觉识别: {_recog!r}")
+                                        recognition_result = ""
+                                        recognition_stream = self.recognizer.create_stream()
+                                        self._reset_utt_state()
+                                        # 连续模式下噪声不应无限续命空闲计时：约 4 秒后自动回待机
+                                        try:
+                                            self.last_voice_time = time.time() - max(
+                                                0.0, float(self.idle_timeout) - 4.0
+                                            )
+                                        except Exception:
+                                            pass
+                                        start_audio_stream()
+                                        continue
+                                except Exception:
+                                    pass
                             if self._wake_prefixed_command_pending:
                                 self._wake_prefixed_command_pending = False
                                 command, prefix_stripped = (
@@ -3245,6 +3530,7 @@ class VoiceAssistant:
                         else:
                             if self.continuous_mode:
                                 recognition_stream = self.recognizer.create_stream()
+                                self._reset_utt_state()
                             else:
                                 if not self._is_openclaw_busy:
                                     self.visual.hide_effects()
@@ -3340,6 +3626,70 @@ class VoiceAssistant:
         # 同样记录打断时间，防止误触发退出检测
         self._last_interrupt_time = time.time()
 
+    # ── 物理键鼠接管检测（低级钩子）＋连按 Esc 急停 ─────────────────
+
+    def _arm_input_guard(self, turn_id):
+        """本轮处理期间布防：实体键鼠操作或连按两次 Esc 立即取消任务。
+
+        默认关闭（2026-12-23 用户反馈：他可能同时在操作别的窗口，动一下键鼠就
+        中止任务会误伤）。需要时设 JARVIS_TAKEOVER_GUARD=1 启用。
+        """
+        if not _env_bool("JARVIS_TAKEOVER_GUARD", False):
+            return
+        g = getattr(self, "_input_guard", None)
+        if g is None:
+            from input_guard import InputGuard
+            g = InputGuard()
+            ok = g.start()
+            self._input_guard = g
+            if not ok:
+                print(f"[接管] 物理键鼠接管检测不可用（忽略）: {g.last_error}")
+                return
+        from input_guard import clear_turn_stop
+        clear_turn_stop()
+        g.arm(str(turn_id), self._on_user_takeover)
+
+    def _disarm_input_guard(self, turn_id):
+        try:
+            g = getattr(self, "_input_guard", None)
+            if g is not None:
+                g.disarm()
+            from input_guard import clear_turn_stop
+            clear_turn_stop(str(turn_id))
+        except Exception:
+            pass
+
+    def _on_user_takeover(self, reason, turn_id):
+        """钩子线程回调：绝不阻塞钩子，取消动作放到辅助线程里做。"""
+        labels = {"double_escape": "连按 Esc", "keyboard": "键盘输入", "mouse": "鼠标操作"}
+        label = labels.get(reason, str(reason))
+
+        def _do():
+            try:
+                from input_guard import signal_turn_stop
+                signal_turn_stop(turn_id, reason)
+            except Exception:
+                pass
+            try:
+                self.openclaw.cancel_task()
+            except Exception:
+                pass
+            try:
+                self._stop_openclaw_request.set()
+            except Exception:
+                pass
+            try:
+                stop_tts()
+            except Exception:
+                pass
+            print(f"\n[接管] 检测到用户{label}：立即停止当前任务（turn {turn_id}）")
+
+        try:
+            import threading as _threading
+            _threading.Thread(target=_do, name="jarvis-takeover", daemon=True).start()
+        except Exception:
+            pass
+
     def _clear_openclaw_context(self):
         """退下时通知主脑清空会话上下文（异步，不阻塞）"""
         try:
@@ -3357,6 +3707,34 @@ class VoiceAssistant:
         一律走 agent 兜底（fail-open）。
         """
         import routing
+        self._last_route_lane = "agent"
+        # Tier 1：白名单轻对话（闲聊/讲笑话/夸奖…）走可选快模型；失败或 [AGENT] 交回主脑
+        fc = getattr(self, "_fast_chat", None)
+        if (
+            fc is not None
+            and fc.is_available()
+            and not force_agent_reason
+            and routing.is_obviously_light(text)
+        ):
+            try:
+                _ctx = ""
+                try:
+                    import voice_context_store
+                    _aid = str((self.current_cfg or {}).get("id") or "jarvis")
+                    _turns = voice_context_store.recent_turns(_aid, limit=2)
+                    _ctx = "\n".join(
+                        f"{t.get('role', '')}: {str(t.get('content', ''))[:80]}" for t in _turns
+                    )
+                except Exception:
+                    _ctx = ""
+                print(f"[分流] Tier1 快对话模型: {text[:30]}")
+                self._last_route_lane = "tier1"
+                return fc.stream_reply(
+                    text, on_chunk=on_chunk, on_start=on_start, on_end=on_end, context=_ctx,
+                )
+            except Exception as h:  # noqa: BLE001 — AgentHandoff 或网络异常一律回主脑
+                print(f"[分流] Tier1 快对话模型交回主脑（{h}）")
+
         fp = getattr(self, "_fast_path", None)
         use_fast = (
             fp is not None
@@ -3536,6 +3914,419 @@ class VoiceAssistant:
         except Exception as e:
             print(f"[摄像头] 存在检测异常: {e}")
 
+    # ── 借鉴灵驭思路的本地增强辅助方法 ─────────────────────────────
+
+    def _should_log_standby_asr(self, text: str) -> bool:
+        """降噪：待机 ASR 只在文本像唤醒词（或显式开启 verbose）时打印，
+        避免环境闲聊/电视声刷屏控制台日志。"""
+        if _env_bool("JARVIS_STANDBY_ASR_VERBOSE", False):
+            return True
+        t = (text or "").strip().lower()
+        if not t:
+            return False
+        try:
+            import difflib
+            for wake_word in self.keyword_mapping:
+                w = (wake_word or "").strip().lower()
+                if not w:
+                    continue
+                if w in t or t in w:
+                    return True
+                if difflib.SequenceMatcher(None, t[: max(len(w), 6)], w).ratio() >= 0.6:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _get_action_caches(self):
+        """Lazy-init single-step & multi-step action memory stores."""
+        if self._action_cache is not None:
+            return self._action_cache, self._sequence_cache
+        try:
+            from action_memory import ActionCache, SequenceCache, FrameStore
+            base = os.path.join(_PROJECT_DIR, "data", "action_memory")
+            self._action_frames = FrameStore(capacity=6)
+            self._action_cache = ActionCache(
+                os.path.join(base, "action-cache.json"), frames=self._action_frames
+            )
+            self._sequence_cache = SequenceCache(
+                os.path.join(base, "sequence-cache.json"),
+                action_cache=self._action_cache, frames=self._action_frames,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[动作记忆] 初始化失败（忽略）: {e}")
+            self._action_cache = None
+            self._sequence_cache = None
+        return self._action_cache, self._sequence_cache
+
+    def _record_voice_context(self, user_text: str, assistant_text: str, lane: str = "agent") -> None:
+        """把一轮对话（用户原话 + 最终回复 + 来源层）写入共享近期上下文库。
+
+        所有出口（快捷指令/动作记忆回放/Tier1/主脑）统一落盘，主脑下一轮
+        `_build_context` 会自动注入最近 6 条、快模型注入最近 2 条，避免跨层失忆。
+        """
+        try:
+            u = (user_text or "").strip()
+            a = (assistant_text or "").strip()
+            if not u or not a or u.startswith("voice-assistant-wake-up"):
+                return
+            import voice_context_store
+            aid = str((self.current_cfg or {}).get("id") or "jarvis")
+            voice_context_store.append_turn(aid, lane, "user", u)
+            voice_context_store.append_turn(aid, lane, "assistant", a)
+        except Exception as e:  # noqa: BLE001
+            print(f"[近期上下文] 写入失败（忽略）: {e}")
+
+    def _try_quick_action(self, text: str):
+        """Tier 0：本地规则匹配明确简短的指令（时间/音量/截屏/打开应用…）。
+
+        返回 None 表示未命中（交下一层）；返回 "" 表示命中且静默处理（如“哈哈”附和）。
+        """
+        try:
+            from quick_actions import match_quick_action, execute_quick_action
+            match = match_quick_action(text)
+            if not match:
+                return None
+            reply = execute_quick_action(match)
+            if reply is not None:
+                print(f"[快捷] 本地执行: {match.get('intent')} {match.get('arg') or ''}".strip())
+            return reply
+        except Exception as e:  # noqa: BLE001
+            print(f"[快捷] 本地执行异常（回退主脑）: {e}")
+            return None
+
+    def _try_local_replay(self, text: str):
+        """Try replaying a remembered click/sequence locally.
+
+        Returns a short spoken reply on success, or None to fall back to the
+        main brain (also on miss / partial failure).
+        """
+        if not self._action_memory_enabled or not text:
+            return None
+        try:
+            from safety_guard import is_high_risk_text
+            if is_high_risk_text(text):
+                return None
+            # 第 5 层：元素签名回放优先（窗口类/控件名/角色签名，抗移动缩放，不碰鼠标）
+            try:
+                from element_memory import replay_text
+                em = replay_text(text)
+                if em.get("ok"):
+                    el = (em.get("element") or {})
+                    print(
+                        f"[动作记忆] 元素签名回放成功: {text!r} -> {em.get('method')} "
+                        f"{el.get('role')} {el.get('name')!r} ({(em.get('window') or {}).get('exe')})"
+                    )
+                    return em.get("reply") or "好的，先生。"
+            except Exception as em_err:  # noqa: BLE001
+                print(f"[动作记忆] 元素签名回放异常（回退）: {em_err}")
+            from text_normalize import normalize_command
+            from action_memory import normalize_sequence_key
+            if not normalize_command(text) and not normalize_sequence_key(text):
+                return None
+            cache, seq = self._get_action_caches()
+            if cache is None:
+                return None
+            if not cache.entries and (seq is None or not seq.entries):
+                return None
+            import action_runtime as rt
+            img = rt.capture_screen_rgb()
+            if img is None:
+                return None
+            fid = f"live-{time.time_ns()}"
+            self._action_frames.add(fid, img)
+
+            # 1) multi-step sequence first (its first step is the visual gate)
+            if seq is not None and normalize_sequence_key(text):
+                entry = seq.match(text, fid)
+                if entry:
+                    steps = entry["steps"]
+                    executed = 0
+                    ok = True
+                    for i, step in enumerate(steps):
+                        act = step["act"]
+                        if i > 0:
+                            time.sleep(0.18)
+                            nxt = rt.capture_screen_rgb()
+                            if nxt is None:
+                                ok = False
+                                break
+                            fid_i = f"live-{time.time_ns()}"
+                            self._action_frames.add(fid_i, nxt)
+                            if not seq.verify_step(step, fid_i):
+                                ok = False
+                                break
+                        res = rt.execute_act(act)
+                        if not res.get("ok"):
+                            ok = False
+                            break
+                        executed += 1
+                        time.sleep(0.28 if act.get("action") in rt.CLICK_ACTIONS else 0.12)
+                    ok = ok and executed == len(steps)
+                    try:
+                        seq.report(entry["key"], ok)
+                    except Exception:
+                        pass
+                    if ok:
+                        print(f"[动作记忆] 序列回放成功: {text!r}（{len(steps)} 步）")
+                        return "好的，先生。"
+                    if executed == 0:
+                        print(f"[动作记忆] 序列首步未生效，交给主脑: {text!r}")
+                        return None
+                    print(f"[动作记忆] 序列中途失配（已完成 {executed}/{len(steps)} 步），交给主脑")
+                    return None
+
+            # 2) single-step click memory
+            hit = cache.match(text, fid)
+            if hit:
+                res = rt.execute_act({"action": hit["action"], "x": hit["x"], "y": hit["y"]})
+                if res.get("ok"):
+                    time.sleep(0.2)
+                    print(f"[动作记忆] 单步命中: {text!r} -> {hit['action']}({hit['x']},{hit['y']}) mae={hit['mae']:.2f}")
+                    return "好的，先生。"
+        except Exception as e:  # noqa: BLE001
+            print(f"[动作记忆] 回放异常（回退主脑）: {e}")
+        return None
+
+    def _learn_from_turn(self, turn_id: int, command: str) -> None:
+        """Collect actions recorded by desktop_action.py during this turn and
+        learn a single-step click or multi-step sequence when clean/verified."""
+        if not self._action_memory_enabled or not turn_id or not command:
+            return
+        try:
+            import action_runtime as rt
+            from safety_guard import is_high_risk_text
+            rec = rt.load_turn_record(str(turn_id))
+            if not rec or not rec.get("steps"):
+                return
+            clean_cmd = command.strip().splitlines()[-1].strip() if command.strip() else ""
+            if not clean_cmd or clean_cmd.startswith("voice-assistant-wake-up") or is_high_risk_text(clean_cmd):
+                rt.clear_turn_record(str(turn_id))
+                return
+            cache, seq = self._get_action_caches()
+            if cache is None:
+                return
+            records = []
+            for i, s in enumerate(rec["steps"]):
+                act = s.get("act") or {}
+                action = act.get("action")
+                if action not in rt.SAFE_ACTIONS:
+                    rt.clear_turn_record(str(turn_id))
+                    return
+                clean_act = {"action": action}
+                for field in ("text", "dy"):
+                    if act.get(field) is not None:
+                        clean_act[field] = act[field]
+                frame_id = ""
+                if action in rt.CLICK_ACTIONS:
+                    try:
+                        clean_act["x"] = float(act["x"])
+                        clean_act["y"] = float(act["y"])
+                    except Exception:
+                        rt.clear_turn_record(str(turn_id))
+                        return
+                    img = rt.load_frame_png(s.get("frame_path") or "")
+                    if img is None:
+                        # no visual anchor available -> cannot learn this click
+                        rt.clear_turn_record(str(turn_id))
+                        return
+                    frame_id = f"turn-{turn_id}-{i}"
+                    self._action_frames.add(frame_id, img)
+                records.append({
+                    "act": clean_act, "frame_id": frame_id,
+                    "elapsed_ms": s.get("elapsed_ms", 400),
+                    "verified": s.get("verified", True),
+                })
+            if len(records) == 1 and records[0]["act"]["action"] in rt.CLICK_ACTIONS:
+                if cache.remember(clean_cmd, records[0]["act"], records[0]["frame_id"]):
+                    print(f"[动作记忆] 已学习单步点击: {clean_cmd!r}")
+            elif len(records) >= 2 and seq is not None:
+                if seq.remember(clean_cmd, records):
+                    print(f"[动作记忆] 已学习多步序列: {clean_cmd!r}（{len(records)} 步）")
+            rt.clear_turn_record(str(turn_id))
+        except Exception as e:  # noqa: BLE001
+            print(f"[动作记忆] 学习异常（忽略）: {e}")
+
+    # ── ASR 二遍复核 + 抢跑 ─────────────────────────────────────────
+
+    def _get_refiner(self):
+        if self._asr_refiner is None:
+            try:
+                from asr_refine import SenseVoiceRefiner, SpeculativeRefiner
+                self._asr_refiner = SenseVoiceRefiner(num_threads=4, language="auto")
+                self._speculative_refiner = SpeculativeRefiner(self._asr_refiner)
+            except Exception as e:  # noqa: BLE001
+                print(f"[ASR复核] 初始化失败（回退流式文本）: {e}")
+                self._asr_refiner = False
+        return self._asr_refiner or None
+
+    def _append_utt_audio(self, asr_samples) -> None:
+        try:
+            import numpy as np
+            arr = np.asarray(asr_samples).reshape(-1)
+            if arr.size == 0:
+                return
+            self._utt_audio_chunks.append(arr.copy())
+            total = sum(len(c) for c in self._utt_audio_chunks)
+            while total > self._utt_audio_max_samples and len(self._utt_audio_chunks) > 1:
+                total -= len(self._utt_audio_chunks.pop(0))
+        except Exception:
+            pass
+
+    def _utt_audio_snapshot(self):
+        try:
+            import numpy as np
+            if not self._utt_audio_chunks:
+                return None
+            return np.concatenate(self._utt_audio_chunks)
+        except Exception:
+            return None
+
+    def _reset_utt_state(self) -> None:
+        self._utt_audio_chunks = []
+        self._utt_voiced_seconds = 0.0
+        self._utt_last_loud_time = 0.0
+        self._precommit_text = ""
+        try:
+            if self._speculative_refiner is not None:
+                self._speculative_refiner.cancel()
+        except Exception:
+            pass
+        self._reset_awake_vad_stream()
+
+    def _feed_awake_vad(self, samples) -> bool:
+        """把清醒监听的一帧音频喂给人声 VAD，返回“此刻是否在说话”。
+
+        顺带清掉 VAD 已完成的语音段队列，避免内存累积。
+        """
+        vad = getattr(self, "_awake_vad", None)
+        if vad is None:
+            return False
+        try:
+            vad.accept_waveform(samples)
+            speaking = bool(vad.is_speech_detected())
+            try:
+                while not vad.empty():
+                    vad.pop()
+            except Exception:
+                pass
+            return speaking
+        except Exception:
+            return False
+
+    def _reset_awake_vad_stream(self) -> None:
+        """每句结束后复位 VAD 判停状态（tracker 标志 + 模型内部状态）。"""
+        try:
+            tracker = getattr(self, "_vad_tracker", None)
+            if tracker is not None:
+                tracker.reset()
+        except Exception:
+            pass
+        try:
+            vad = getattr(self, "_awake_vad", None)
+            if vad is not None:
+                vad.reset()
+        except Exception:
+            pass
+
+    def _maybe_start_precommit_refine(self, stream_text: str, silence_duration: float) -> None:
+        """抢跑：在判停前约 60ms 提前启动 SenseVoice 复核线程。"""
+        if self._asr_refine_mode != "sense_voice" or not stream_text:
+            return
+        try:
+            from speech_endpoint import adaptive_pause_seconds, looks_incomplete
+            if looks_incomplete(stream_text):
+                return
+            delay = adaptive_pause_seconds(self._utt_voiced_seconds)
+            if silence_duration < max(0.05, delay - 0.06):
+                return
+            if self._precommit_text == stream_text:
+                return
+            refiner = self._get_refiner()
+            if refiner is None or self._speculative_refiner is None:
+                return
+            audio = self._utt_audio_snapshot()
+            if audio is None:
+                return
+            self._precommit_text = stream_text
+            self._speculative_refiner.start(
+                audio, stream_text, sample_rate=self._asr_rate,
+                voiced_seconds=self._utt_voiced_seconds,
+            )
+        except Exception:
+            pass
+
+    def _refine_transcript(self, stream_text: str) -> str:
+        """Second-pass sensevoice refinement for the final utterance text."""
+        if self._asr_refine_mode != "sense_voice" or not stream_text:
+            self._reset_utt_state()
+            return stream_text
+        refiner = self._get_refiner()
+        if refiner is None:
+            self._reset_utt_state()
+            return stream_text
+        voiced_seconds = float(getattr(self, "_utt_voiced_seconds", 0.0) or 0.0)
+        res = None
+        try:
+            if self._speculative_refiner is not None:
+                res = self._speculative_refiner.collect(stream_text, timeout=1.0)
+        except Exception:
+            res = None
+        if not res or res.get("stream_text") != stream_text:
+            audio = self._utt_audio_snapshot()
+            if audio is not None and len(audio) > 0:
+                try:
+                    res = refiner.refine(
+                        audio, stream_text, sample_rate=self._asr_rate,
+                        voiced_seconds=voiced_seconds,
+                    )
+                except Exception:
+                    res = None
+        final_text = stream_text
+        if res and res.get("used_refine"):
+            final_text = res["text"]
+            print(
+                f"[ASR复核] 流式={stream_text!r} → SenseVoice={final_text!r} "
+                f"({res.get('elapsed_ms', 0):.0f}ms)"
+            )
+        # A/B 数据落盘，便于后续统计
+        if res:
+            try:
+                import json as _json
+                os.makedirs(os.path.dirname(self._asr_refine_log), exist_ok=True)
+                with open(self._asr_refine_log, "a", encoding="utf-8") as f:
+                    f.write(_json.dumps({
+                        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "stream": stream_text,
+                        "sense": res.get("sense_text", ""),
+                        "final": final_text,
+                        "used": bool(res.get("used_refine")),
+                    }, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+        self._reset_utt_state()
+        return final_text
+
+    def _speak_gate_prompt(self, prompt: str) -> None:
+        """Speak a short local confirmation prompt without the mic echo being
+        dispatched as a command."""
+        try:
+            self.visual.show_ai_text(prompt)
+        except Exception:
+            pass
+        self._suppress_recognition_until_tts_done = True
+        try:
+            stop_tts()
+            text_to_speech_play(prompt)
+            deadline = time.time() + 8.0
+            while is_tts_playing() and time.time() < deadline:
+                time.sleep(0.03)
+            time.sleep(0.25)
+        except Exception as e:  # noqa: BLE001
+            print(f"[安全确认] 播报提示失败（忽略）: {e}")
+        finally:
+            self._suppress_recognition_until_tts_done = False
+
     def _on_recognized(self, text: str):
         """识别结果 → 发送给当前主脑 → 整体合成播报回复"""
         self.proactive.touch()  # 用户交互 → 重置工作计时器
@@ -3557,6 +4348,60 @@ class VoiceAssistant:
             else:  # new_command：搁置旧任务，把这句当新指令发引擎
                 self._abandon_previous_task()
 
+        # ── 本地风险守卫：高风险指令（付款/删除/发送/安装…）先本地二次确认 ──
+        risk_confirmed_this_turn = False
+        guard = getattr(self, "_risk_guard", None)
+        if guard is not None:
+            try:
+                if guard.has_pending:
+                    pending_cmd = guard.pending_text
+                    decision = guard.resolve_reply(text)
+                    if decision == "confirm" and pending_cmd:
+                        print(f"[安全确认] 已确认执行: {pending_cmd!r}")
+                        text = pending_cmd
+                        risk_confirmed_this_turn = True
+                    elif decision == "cancel":
+                        print("[安全确认] 用户取消")
+                        self._speak_gate_prompt("好的，已取消。")
+                        return
+                    else:
+                        from safety_guard import confirmation_prompt as _cp
+                        self._speak_gate_prompt(_cp(guard.pending_effects))
+                        return
+                elif guard.mode != "never" and not str(text).startswith("voice-assistant-wake-up"):
+                    effects = guard.check(text)
+                    if effects:
+                        from safety_guard import confirmation_prompt as _cp
+                        print(f"[安全确认] 高风险指令等待确认: {text!r} effects={effects}")
+                        self._speak_gate_prompt(_cp(effects))
+                        return
+            except Exception as e:  # noqa: BLE001
+                print(f"[安全确认] 守卫异常（放行）: {e}")
+
+        # ── Tier 0 本地快捷指令（零模型）命中则直接回应 ──
+        if self._quick_actions_enabled and not str(text).startswith("voice-assistant-wake-up"):
+            quick_reply = self._try_quick_action(text)
+            if quick_reply is not None:
+                self.last_voice_time = time.time()
+                if quick_reply:
+                    self._speak_gate_prompt(quick_reply)
+                    self._record_voice_context(text, quick_reply, "quick")
+                if self.continuous_mode:
+                    print("◈ Go ahead, sir. I am listening...", flush=True)
+                return
+
+        # ── 本地动作记忆回放（单步点击 / 多步序列）命中则跳过主脑 ──
+        if not str(text).startswith("voice-assistant-wake-up"):
+            local_reply = self._try_local_replay(text)
+            if local_reply:
+                self.last_voice_time = time.time()
+                self._speak_gate_prompt(local_reply)
+                self._record_voice_context(text, local_reply, "action")
+                if self.continuous_mode:
+                    print("◈ Go ahead, sir. I am listening...", flush=True)
+                return
+
+        learn_command = text.strip().splitlines()[-1].strip() if str(text).strip() else ""
         original_handoff_intent = self._agent_handoff_intent(text)
         agent_label = self._agent_label()
         print(f"\n[→ {agent_label}] {text}")
@@ -3598,8 +4443,20 @@ class VoiceAssistant:
             turn_id = self._processing_turn_id
             self._is_processing = True  # 标记全流程：指令发出→主脑回复→TTS播报完毕
             self._is_openclaw_busy = True
+        # 传给 desktop_action.py 子进程：本轮动作执行后写入 runtime 记录供学习
+        os.environ["JARVIS_TURN_ID"] = str(turn_id)
+        os.environ["JARVIS_VOICE_COMMAND"] = learn_command
+        # 本轮高危口令已获用户本地确认 → 允许桌面助手执行高风险控件（仅本轮）
+        if risk_confirmed_this_turn:
+            os.environ["JARVIS_RISK_CONFIRMED"] = "1"
+        else:
+            os.environ.pop("JARVIS_RISK_CONFIRMED", None)
         self._stop_openclaw_request.clear()
         self._openclaw_request_active.set()
+        try:
+            self._arm_input_guard(turn_id)
+        except Exception as e:  # noqa: BLE001
+            print(f"[接管] 输入守卫启动失败（忽略）: {e}")
 
         try:
             import threading
@@ -3834,6 +4691,12 @@ class VoiceAssistant:
             if status == "success":
                 reply = data
                 if reply:
+                    if not self._stop_openclaw_request.is_set():
+                        self._record_voice_context(
+                            learn_command or str(text).strip(),
+                            reply,
+                            getattr(self, "_last_route_lane", "agent"),
+                        )
                     print()
                     # 流已结束：停止停顿监控，把剩余缓冲全部入队
                     tts_threads_stop.set()
@@ -3890,10 +4753,42 @@ class VoiceAssistant:
             except Exception:
                 pass
             self.last_voice_time = time.time()
+            try:
+                if os.environ.get("JARVIS_TURN_ID") == str(turn_id):
+                    os.environ.pop("JARVIS_TURN_ID", None)
+                    os.environ.pop("JARVIS_VOICE_COMMAND", None)
+                    os.environ.pop("JARVIS_RISK_CONFIRMED", None)
+            except Exception:
+                pass
+            try:
+                self._disarm_input_guard(turn_id)
+            except Exception:
+                pass
+            learned_next = None
+            try:
+                if self._stop_openclaw_request.is_set():
+                    import action_runtime as _rt
+                    _rt.clear_turn_record(str(turn_id))
+                else:
+                    self._learn_from_turn(turn_id, learn_command)
+            except Exception as e:  # noqa: BLE001
+                print(f"[动作记忆] 学习流程异常（忽略）: {e}")
             with self._processing_turn_lock:
                 if self._processing_turn_id == turn_id:
                     self._is_processing = False
                     self._is_openclaw_busy = False
+                    if (
+                        self._cmd_queue_enabled
+                        and self._cmd_queue is not None
+                        and not self._stop_openclaw_request.is_set()
+                        and self.is_awake
+                    ):
+                        learned_next = self._cmd_queue.pop()
+            if learned_next:
+                print(f"[指令队列] 执行排队指令: {learned_next!r}")
+                threading.Thread(
+                    target=self._on_recognized, args=(learned_next,), daemon=True
+                ).start()
 
     def run(self):
         """运行语音助手"""
@@ -4017,6 +4912,33 @@ class VoiceAssistant:
             print(f"[重启] 执行重启脚本失败: {e}")
 
 
+def _win_python_pid_alive(pid: int) -> bool:
+    """Windows: 判断 pid 是否仍是一个存活的 python 进程（不用 os.kill(pid, 0)，
+    因为在 Windows 上 os.kill 对任意信号都会直接 TerminateProcess）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        if code.value != STILL_ACTIVE:
+            return False
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower() in ("python.exe", "pythonw.exe")
+        return True
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _enforce_single_instance():
     """启动时确保只有一个实例：杀掉 PID 文件中记录的其它存活实例。
 
@@ -4032,6 +4954,23 @@ def _enforce_single_instance():
         return
 
     if old_pid <= 0 or old_pid == os.getpid():
+        return
+
+    if os.name == "nt":
+        if not _win_python_pid_alive(old_pid):
+            return  # 旧实例已不存在（或 PID 已被非 python 进程复用）
+        print(f"[单例] 检测到已有助手实例 PID={old_pid}，正在终止以避免重复进程...")
+        import subprocess
+        subprocess.run(
+            ["taskkill", "/PID", str(old_pid), "/F"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        for _ in range(20):
+            if not _win_python_pid_alive(old_pid):
+                break
+            time.sleep(0.1)
         return
 
     try:

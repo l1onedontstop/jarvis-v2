@@ -18,7 +18,7 @@ from assistants.tts import AssistantTTS
 logger = logging.getLogger(__name__)
 
 _PROJECT_DIR = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 
 # MeloTTS 模型固有输出振幅极低（peak≈0.13, -18 dBFS），合成后做

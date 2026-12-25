@@ -581,6 +581,10 @@ class JarvisAgentVisual implements AgentVisual {
         duration: const Duration(milliseconds: 500),
         curve: Curves.easeOutCubic,
       );
+      debugPrint('wake: opacity status=${_ringOpacityController.status} scale=${_ringScaleController.value}');
+      Future.delayed(const Duration(seconds: 1), () {
+        debugPrint('wake+1s: opacity=${_ringOpacityController.value} status=${_ringOpacityController.status} scale=${_ringScaleController.value} active=${_isEffectActive.value}');
+      });
     } else if (command == 'reset_scale') {
       // 用户讲完话，恢复特效大小（从 1.5 回到 1）
       _isSpeaking = false;
@@ -1168,6 +1172,7 @@ class _JarvisSequencePlayerState extends State<JarvisSequencePlayer>
   // 1. 异步初始化：先动态读取文件数量，再加载图片
   Future<void> _initSequence() async {
     await _loadFramePaths();
+    debugPrint('SEQ[${widget.assetDir}] paths=${_framePaths.length}');
     if (_framePaths.isNotEmpty) {
       await _decodeAllFrames();
       // 动态计算动画时长
@@ -1178,6 +1183,7 @@ class _JarvisSequencePlayerState extends State<JarvisSequencePlayer>
       final running = widget.runningNotifier?.value ?? true;
       if (running) _controller.repeat();
       if (mounted) setState(() => _isLoaded = true);
+      debugPrint('SEQ[${widget.assetDir}] ready loaded=$_isLoaded frames=${_cachedFrames.length}');
     }
   }
 
@@ -1215,9 +1221,10 @@ class _JarvisSequencePlayerState extends State<JarvisSequencePlayer>
         final frame = await codec.getNextFrame();
         _cachedFrames.add(frame.image);
       } catch (e) {
-        debugPrint('解码帧失败: $path');
+        debugPrint('解码帧失败: $path: $e');
       }
     }
+    debugPrint('SEQ[${widget.assetDir}] decoded ${_cachedFrames.length}/${_framePaths.length}');
   }
 
   @override

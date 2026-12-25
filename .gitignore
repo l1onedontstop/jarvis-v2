@@ -158,3 +158,18 @@ run/
 
 # 本机 MCP 工具配置（npx ruflo），与项目代码无关，不入库
 .mcp.json
+
+# Electron runtime copy & build outputs (binary)
+apps/hud-runtime/
+apps/control_center/
+apps/assistant_overlay/
+
+
+# Optimization runtime artifacts
+data/action_runtime/
+data/annotated/
+data/asr_ab_audio/
+data/asr_ab_results.json
+data/asr_ab_log.jsonl
+data/voice_context/
+
