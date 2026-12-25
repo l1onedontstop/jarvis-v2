@@ -173,3 +173,7 @@ data/asr_ab_results.json
 data/asr_ab_log.jsonl
 data/voice_context/
 
+# 运行时运行记录（动作/序列记忆缓存、临时识别结果），本机产生，不入库
+data/action_memory/
+data/see_calc*.json
+
